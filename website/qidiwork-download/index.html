@@ -175,8 +175,8 @@
       </div>
       <div class="sell">
         <span class="ico">🛡️</span>
-        <h3>代码签名</h3>
-        <p>安装包的 Authenticode 代码签名由 <b>SignPath Foundation</b>（开源项目免费代码签名计划）提供，私钥由其 HSM 托管；签名版的发布者信息可在安装包「属性 → 数字签名」页核验。</p>
+        <h3>可验证下载</h3>
+        <p>每个安装包提供 SHA-256 校验值；Authenticode 代码签名（让 Windows 显示发布者身份、免 SmartScreen 拦截）正在筹备中，首个签名版发布前如遇蓝色提示，点「更多信息 → 仍要运行」即可，不影响使用。</p>
       </div>
     </div>
 
@@ -192,7 +192,7 @@
 
     <div class="guide">
       <h2>安装指引</h2>
-      <div class="step"><span class="n">1</span><p><b>SmartScreen 提示：</b>早期版本安装包没有代码签名，Windows 可能弹出蓝色「Windows 已保护你的电脑」提示，点击「更多信息」→「仍要运行」即可，并可通过上方 SHA-256 校验完整性。自启用 <b>SignPath Foundation</b> 代码签名起的版本不再出现该提示，安装包属性页将显示发布者「SignPath Foundation」。</p></div>
+      <div class="step"><span class="n">1</span><p><b>SmartScreen 提示：</b>当前版本暂无 Authenticode 代码签名，Windows 可能弹出蓝色「Windows 已保护你的电脑」提示，点击「更多信息」→「仍要运行」即可，并可通过上方 SHA-256 校验完整性。代码签名正在筹备中，启用后的版本将显示发布者信息、不再出现该提示。</p></div>
       <div class="step"><span class="n">2</span><p><b>管理员授权：</b>安装过程会弹一次 UAC 窗口，点「是」即可；AI 内核已随安装包平铺分发，无需单独下载配置。</p></div>
       <div class="step"><span class="n">3</span><p><b>首次启动：</b>安装完成后程序自动启动，在设置面板填入模型 API Key（或登录 QIDI 账号使用免费协同模型）即可开始工作。</p></div>
     </div>

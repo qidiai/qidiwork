@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Provider switched to intern-s1 (InternLM/书生大模型) via OpenAI-compatible API
 - ACP permission requests wait indefinitely for an explicit response; the session's prompt budget pauses while waiting (replaces the 120s timeout-to-reject that forced users to stay at the computer)
 - GUI close button minimizes to tray instead of exiting; in-flight agent tasks keep running (tray menu: show window / quit)
-- Release chain optionally signs the installer via SignPath Foundation when SIGNPATH_API_TOKEN is configured; download center states the SignPath code-signing notice and updated SmartScreen guidance
+- Release chain can optionally sign the installer via SignPath (tooling complete, 7/7 self-tests; SignPath Foundation application was rejected on visibility grounds 2026-11-22, route pending — see docs/ops/code-signing.md); download center and README now state the honest "signing in progress" status
 
 ### Security
 - Four rounds of security audit completed (62 findings total: 15 Critical, 15 High, 30 Medium, 5 Low)

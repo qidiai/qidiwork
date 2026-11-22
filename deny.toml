@@ -12,6 +12,9 @@ allow = [
     "BSL-1.0",
     "MPL-2.0",
     "Unicode-3.0",
+    # webpki-root-certs 1.x 用 CDLA-Permissive-2.0(数据用途的宽松许可,
+    # 仅 Mozilla 根证书数据本身,不含代码),经评估加入白名单。
+    "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.8
 

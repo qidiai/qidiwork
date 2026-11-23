@@ -1106,6 +1106,7 @@ pub async fn bid_export_docx(
         .style_id
         .clone()
         .unwrap_or_else(|| crate::office::bid::paths::DEFAULT_STYLE_ID.to_string());
+    let max_pages = request.max_pages;
     let tpl = crate::office::bid::paths::resolve_template_path(&app, &style_id)?;
     if request.output_path.trim().is_empty() {
         return Err("输出路径为空".to_string());
@@ -1115,12 +1116,17 @@ pub async fn bid_export_docx(
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let (stats, bytes) = tauri::async_runtime::spawn_blocking(move || {
-        office::bid::fill::export(&request, &tpl, &out)
+    // 实测页数放在同一个 blocking 闭包里：测量本身是阻塞的（WPS COM，≤90s），
+    // 且失败只降级不阻断——没测到页数不代表导出失败。
+    let (stats, bytes, measured) = tauri::async_runtime::spawn_blocking(move || {
+        let (stats, bytes) = office::bid::fill::export(&request, &tpl, &out)?;
+        let measured = office::bid::pages::measure(&out).ok();
+        Ok::<_, crate::office::bid::BidError>((stats, bytes, measured))
     })
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
+    let (pages, words, over_max_pages) = office::bid::pages::summarize(measured, max_pages);
     Ok(crate::office::bid::model::BidExportResult {
         path: out_display,
         bytes,
@@ -1128,6 +1134,9 @@ pub async fn bid_export_docx(
         paragraphs: stats.paragraphs,
         tables: stats.tables,
         figures: stats.figures,
+        pages,
+        words,
+        over_max_pages,
     })
 }
 
@@ -1147,12 +1156,14 @@ pub async fn bid_check_docx(path: String) -> Result<crate::office::bid::verify::
 /// 与 CLI `bid-export --md` 同一终点:读 md → 以 md 父目录为图片基准解析
 /// → 走应用资源目录里的默认模板(`DEFAULT_STYLE_ID`)填充导出。
 /// `number`:是否自动编号(B.2 的 `--no-number` 复选框取反),None 视为开。
+/// `max_pages`:页数红线(可选),None 不设限;超限只在结果里标记,不阻断导出。
 #[tauri::command]
 pub async fn bid_export_md(
     app: AppHandle,
     md_path: String,
     out_path: String,
     number: Option<bool>,
+    max_pages: Option<u32>,
 ) -> Result<crate::office::bid::model::BidExportResult, String> {
     if md_path.trim().is_empty() {
         return Err("Markdown 路径为空".to_string());
@@ -1180,13 +1191,17 @@ pub async fn bid_export_md(
         output_path: out_path.clone(),
         style_id: None,
         figure_width_cm: None,
+        max_pages,
     };
-    let (stats, bytes) = tauri::async_runtime::spawn_blocking(move || {
-        office::bid::fill::export(&req, &tpl, &out)
+    let (stats, bytes, measured) = tauri::async_runtime::spawn_blocking(move || {
+        let (stats, bytes) = office::bid::fill::export(&req, &tpl, &out)?;
+        let measured = office::bid::pages::measure(&out).ok();
+        Ok::<_, crate::office::bid::BidError>((stats, bytes, measured))
     })
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
+    let (pages, words, over_max_pages) = office::bid::pages::summarize(measured, max_pages);
     Ok(crate::office::bid::model::BidExportResult {
         path: out_display,
         bytes,
@@ -1194,6 +1209,9 @@ pub async fn bid_export_md(
         paragraphs: stats.paragraphs,
         tables: stats.tables,
         figures: stats.figures,
+        pages,
+        words,
+        over_max_pages,
     })
 }
 

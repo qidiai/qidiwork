@@ -729,6 +729,7 @@ mod tests {
             output_path: out.to_string_lossy().to_string(),
             style_id: None,
             figure_width_cm: None,
+            max_pages: None,
         }
     }
 
@@ -778,6 +779,7 @@ mod tests {
             output_path: out.to_string_lossy().to_string(),
             style_id: None,
             figure_width_cm: None,
+            max_pages: None,
         };
 
         let (stats, bytes) = export(&req, Path::new(TEMPLATE), &out).unwrap();
@@ -787,6 +789,31 @@ mod tests {
         let bad: Vec<String> = report.checks.iter().filter(|c| !c.ok)
             .map(|c| format!("{}:{}", c.name, c.detail)).collect();
         assert!(bad.is_empty(), "不合格 check: {}", bad.join("; "));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 导出 → WPS 实测页数（端到端）：本机有 WPS 时断言 Ok 且页数/字数 ≥1；
+    /// CI runner（windows-latest，无 WPS）容忍降级——降级路径的字段语义由
+    /// `pages::limit_tests::summarize_*` 覆盖，此处只证明「调用不炸、导出物完好」。
+    #[cfg(all(test, windows))]
+    #[test]
+    fn export_then_measure_pages_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("qidi-bid-t2c1-pages-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("pages.docx");
+        let req = minimal_req("页码实测样本：导出后经 WPS COM 重新分页统计。", &out);
+        export(&req, Path::new(TEMPLATE), &out).unwrap();
+        match crate::office::bid::pages::measure(&out) {
+            Ok(stat) => {
+                assert!(stat.pages >= 1, "实测页数应 ≥1,得到 {}", stat.pages);
+                assert!(stat.words >= 1, "实测字数应 ≥1,得到 {}", stat.words);
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                assert!(!msg.trim().is_empty(), "降级错误必须带诊断信息");
+                eprintln!("[skip] 本机无 WPS 或测量失败，跳过实测断言: {msg}");
+            }
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -830,6 +857,7 @@ mod tests {
             output_path: out.to_string_lossy().to_string(),
             style_id: None,
             figure_width_cm: None,
+            max_pages: None,
         };
 
         let (stats, _) = export(&req, Path::new(TEMPLATE), &out).unwrap();
@@ -868,6 +896,7 @@ mod tests {
                 output_path: String::new(),
                 style_id: None,
                 figure_width_cm: None,
+                max_pages: None,
             };
             let err = req.validate().unwrap_err();
             assert!(
@@ -922,6 +951,7 @@ mod tests {
             output_path: out.to_string_lossy().to_string(),
             style_id: None,
             figure_width_cm: None,
+            max_pages: None,
         };
 
         let (stats, _) = export(&req, Path::new(TEMPLATE), &out).unwrap();
@@ -961,6 +991,7 @@ mod tests {
             output_path: out.to_string_lossy().to_string(),
             style_id: None,
             figure_width_cm: None,
+            max_pages: None,
         };
 
         export(&req, Path::new(TEMPLATE), &out).unwrap();
@@ -1000,6 +1031,7 @@ mod tests {
             output_path: out.to_string_lossy().to_string(),
             style_id: None,
             figure_width_cm: None,
+            max_pages: None,
         };
 
         export(&req, Path::new(TEMPLATE), &out).unwrap();
@@ -1043,6 +1075,7 @@ mod tests {
             output_path: out.to_string_lossy().to_string(),
             style_id: None,
             figure_width_cm: None,
+            max_pages: None,
         };
 
         export(&req, Path::new(TEMPLATE), &out).unwrap();
@@ -1081,6 +1114,7 @@ mod tests {
             output_path: out.to_string_lossy().to_string(),
             style_id: None,
             figure_width_cm: None,
+            max_pages: None,
         };
 
         export(&req, Path::new(TEMPLATE), &out).unwrap();
@@ -1107,6 +1141,7 @@ mod tests {
             output_path: out.to_string_lossy().to_string(),
             style_id: None,
             figure_width_cm: None,
+            max_pages: None,
         };
 
         export(&req, Path::new(TEMPLATE), &out).unwrap();
@@ -1132,6 +1167,7 @@ mod tests {
             output_path: out.to_string_lossy().to_string(),
             style_id: None,
             figure_width_cm: None,
+            max_pages: None,
         };
 
         export(&req, Path::new(TEMPLATE), &out).unwrap();
@@ -1164,6 +1200,7 @@ mod tests {
             output_path: out.to_string_lossy().to_string(),
             style_id: None,
             figure_width_cm: None,
+            max_pages: None,
         };
 
         export(&req, Path::new(TEMPLATE), &out).unwrap();
@@ -1191,6 +1228,7 @@ mod tests {
             output_path: out.to_string_lossy().to_string(),
             style_id: None,
             figure_width_cm: None,
+            max_pages: None,
         };
 
         export(&req, Path::new(TEMPLATE), &out).unwrap();
@@ -1226,6 +1264,7 @@ mod tests {
             output_path: out.to_string_lossy().to_string(),
             style_id: None,
             figure_width_cm: None,
+            max_pages: None,
         };
         export(&req, &bare_tpl, &out).unwrap();
 
@@ -1396,6 +1435,7 @@ mod tests {
             output_path: out.to_string_lossy().to_string(),
             style_id: None,
             figure_width_cm: None,
+            max_pages: None,
         }
     }
 

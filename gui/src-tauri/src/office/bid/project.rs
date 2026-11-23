@@ -128,6 +128,7 @@ pub fn build_request(dir: &Path, number: bool) -> BidResult<BidExportRequest> {
         output_path: String::new(),
         style_id: manifest.style_id,
         figure_width_cm: manifest.figure_width_cm,
+        max_pages: manifest.max_pages,
     })
 }
 
@@ -169,6 +170,7 @@ pub fn validate_project(dir: &Path) -> BidResult<Vec<String>> {
             output_path: String::new(),
             style_id: manifest.style_id,
             figure_width_cm: manifest.figure_width_cm,
+            max_pages: manifest.max_pages,
         };
         if let Err(e) = req.validate() {
             problems.push(e.0);

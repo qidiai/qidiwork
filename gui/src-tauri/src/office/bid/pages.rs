@@ -194,6 +194,24 @@ pub fn measure(_docx: &Path) -> BidResult<PageStat> {
     Err(BidError::new("页数测量仅支持 Windows（需本机 WPS）"))
 }
 
+/// 把「导出统计 + 实测结果」映射成结果字段（纯函数，无 COM，跨平台可测）。
+///
+/// 语义（与 `exceeds` 一致）：
+/// - `stat = None`（未实测）：`pages/words` 与 `over` 全 None；
+/// - 设了红线且实测到：`over = Some(exceeds(pages, max))`；
+/// - 未设红线：`over = None`（无从判断 ≠ 没超）。
+///
+/// 命令层只负责「测得到就填、测不到就降级」，判定逻辑全部收敛在这里。
+pub fn summarize(stat: Option<PageStat>, max_pages: Option<u32>)
+    -> (Option<u32>, Option<u32>, Option<bool>)
+{
+    match (stat, max_pages) {
+        (Some(s), Some(max)) => (Some(s.pages), Some(s.words), Some(exceeds(s.pages, Some(max)))),
+        (Some(s), None) => (Some(s.pages), Some(s.words), None),
+        (None, _) => (None, None, None),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 单测：真实测量要 COM + WPS（CI 不可用），此处覆盖 `parse_output` 的异常分支
 // ---------------------------------------------------------------------------
@@ -201,7 +219,7 @@ pub fn measure(_docx: &Path) -> BidResult<PageStat> {
 /// 超页判定是纯函数（无 COM），跨平台可测
 #[cfg(test)]
 mod limit_tests {
-    use super::exceeds;
+    use super::{exceeds, summarize, PageStat};
 
     /// 未设红线永不算超；页数等于上限也只是「刚好达标」，不算超
     #[test]
@@ -217,6 +235,29 @@ mod limit_tests {
     fn exceeds_over_limit_is_true() {
         assert!(exceeds(51, Some(50)));
         assert!(exceeds(5, Some(1)));
+    }
+
+    /// summarize：实测 + 红线 → Some(判定)，含「刚好达标」边界
+    #[test]
+    fn summarize_measured_with_limit() {
+        let stat = PageStat { pages: 50, words: 9000 };
+        assert_eq!(summarize(Some(stat), Some(50)), (Some(50), Some(9000), Some(false)));
+        let stat = PageStat { pages: 51, words: 9100 };
+        assert_eq!(summarize(Some(stat), Some(50)), (Some(51), Some(9100), Some(true)));
+    }
+
+    /// summarize：实测但未设红线 → over 为 None（无从判断 ≠ 没超）
+    #[test]
+    fn summarize_measured_without_limit() {
+        let stat = PageStat { pages: 7, words: 700 };
+        assert_eq!(summarize(Some(stat), None), (Some(7), Some(700), None));
+    }
+
+    /// summarize：未实测（非 Windows/无 WPS/失败）→ 全 None，不假装没超
+    #[test]
+    fn summarize_unmeasured_degrades_to_none() {
+        assert_eq!(summarize(None, Some(50)), (None, None, None));
+        assert_eq!(summarize(None, None), (None, None, None));
     }
 }
 

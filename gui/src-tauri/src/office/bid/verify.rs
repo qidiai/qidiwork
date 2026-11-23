@@ -1282,6 +1282,7 @@ mod tests {
             output_path: out.to_string_lossy().to_string(),
             style_id: None,
             figure_width_cm: None,
+            max_pages: None,
         }
     }
 

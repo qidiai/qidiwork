@@ -184,6 +184,11 @@ pub struct BidExportRequest {
     pub style_id: Option<String>,        // None → bid-engineering-blue-v1
     #[serde(default)]
     pub figure_width_cm: Option<f32>,    // None → 15.5
+    /// 页数红线（可选）：导出后用 WPS 实测页数与之比较，`pages > max` 才算超
+    /// （等于上限视为「刚好达标」）。未设/未实测（非 Windows 或本机无 WPS）
+    /// 时结果里 `over_max_pages` 为 None，**不阻断导出**。
+    #[serde(default)]
+    pub max_pages: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -308,6 +313,17 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 pub struct BidExportResult {
     pub path: String, pub bytes: u64,
     pub chapters: usize, pub paragraphs: usize, pub tables: usize, pub figures: usize,
+    /// WPS 实测页数；未实测（非 Windows / 本机无 WPS / 测量失败）为 None。
+    /// 降级不阻断导出——没有页数不代表导出失败。
+    #[serde(default)]
+    pub pages: Option<u32>,
+    /// WPS 实测字数；同上，未测为 None。
+    #[serde(default)]
+    pub words: Option<u32>,
+    /// 红线判定：设了 `max_pages` 且实测到了页数时为 Some(是否超)，
+    /// 其余情况（未设红线/未实测）为 None——「不知道」不是「没超」。
+    #[serde(default)]
+    pub over_max_pages: Option<bool>,
 }
 
 /// 填充过程统计（fill 返回，命令层映射成 BidExportResult）
@@ -432,6 +448,7 @@ mod tests {
             output_path: String::new(),
             style_id: None,
             figure_width_cm: None,
+            max_pages: None,
         }
     }
 

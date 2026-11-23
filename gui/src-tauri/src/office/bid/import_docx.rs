@@ -832,6 +832,7 @@ mod tests {
             output_path: docx.to_string_lossy().to_string(),
             style_id: None,
             figure_width_cm: None,
+            max_pages: None,
         };
         fill::export(&req, &template, &docx).unwrap();
         assert!(docx.is_file(), "导出失败 {}", docx.display());

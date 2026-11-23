@@ -16,12 +16,20 @@ type BidExportResult = {
   paragraphs: number;
   tables: number;
   figures: number;
+  /** WPS 实测页数;未实测(非 Windows/本机无 WPS/测量失败)为 null——降级不阻断导出。 */
+  pages: number | null;
+  /** WPS 实测字数;同上。 */
+  words: number | null;
+  /** 红线判定:设了 maxPages 且实测到时为 true/false,其余为 null(「不知道」≠「没超」)。 */
+  over_max_pages: boolean | null;
 };
 
 const mdPath = ref("");
 const outPath = ref("");
 // 勾选 = --no-number(章节不自动编号);取消勾选即开启自动编号。
 const noNumber = ref(false);
+// 页数红线(选填):留空不设限;导出后用 WPS 实测页数比较,超限只在结果里警示,不阻断导出。
+const maxPages = ref("");
 const busy = ref(false);
 const error = ref("");
 const result = ref<BidExportResult | null>(null);
@@ -29,6 +37,18 @@ const result = ref<BidExportResult | null>(null);
 const canExport = computed(
   () => !busy.value && mdPath.value.trim().length > 0 && outPath.value.trim().length > 0,
 );
+
+/** 红线输入解析:空 → null(不设限);非正整数 → null 并提示。 */
+function parseMaxPages(): number | null {
+  const raw = maxPages.value.trim();
+  if (!raw) return null;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n <= 0) {
+    error.value = "页数红线需为正整数(留空表示不设限)";
+    return null;
+  }
+  return n;
+}
 
 function fmtBytes(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -71,13 +91,16 @@ async function doExport(): Promise<void> {
   }
   busy.value = true;
   try {
+    const limit = parseMaxPages();
+    if (error.value) return; // 红线输入非法,中止导出
     const res = await invoke<BidExportResult>("bid_export_md", {
       mdPath: mdPath.value.trim(),
       outPath: outPath.value.trim(),
       number: !noNumber.value,
+      maxPages: limit,
     });
     result.value = res;
-    pushSystem(`标书已导出:${res.path}`);
+    pushSystem(`标书已导出:${res.path}${res.pages != null ? `(${res.pages} 页)` : ""}`);
   } catch (e) {
     // 后端错误文案已含具体原因(读文件失败 / 解析失败 / 模板缺失等),原样展示。
     error.value = String(e);
@@ -126,6 +149,21 @@ async function doExport(): Promise<void> {
           <span>不自动编号(章节标题原样输出)</span>
         </label>
 
+        <label class="field">
+          <span class="field-label">页数红线(选填)</span>
+          <input
+            v-model="maxPages"
+            class="input"
+            type="number"
+            min="1"
+            step="1"
+            placeholder="例如 50"
+            :disabled="busy"
+            spellcheck="false"
+          />
+          <span class="field-hint">导出后用本机 WPS 实测页数比较,超限只在结果中警示、不阻断导出;留空不设限。本机未装 WPS 时不测(显示「未测」)。</span>
+        </label>
+
         <p v-if="error" class="err">{{ error }}</p>
 
         <div v-if="result" class="result-box">
@@ -137,7 +175,17 @@ async function doExport(): Promise<void> {
             <div class="result-cell"><span class="num">{{ result.tables }}</span><span class="lbl">表格</span></div>
             <div class="result-cell"><span class="num">{{ result.figures }}</span><span class="lbl">图</span></div>
             <div class="result-cell"><span class="num">{{ fmtBytes(result.bytes) }}</span><span class="lbl">文件大小</span></div>
+            <div class="result-cell">
+              <span class="num">{{ result.pages != null ? result.pages : "未测" }}</span><span class="lbl">页数(WPS 实测)</span>
+            </div>
           </div>
+          <p v-if="result.words != null" class="result-words">实测字数:{{ result.words.toLocaleString() }}</p>
+          <p v-if="result.over_max_pages === true" class="result-warn">
+            ⚠ 超出页数红线 {{ maxPages.value.trim() }} 页(实测 {{ result.pages }} 页),请精简或调高红线
+          </p>
+          <p v-if="result.pages == null" class="result-hint">
+            本机未装 WPS 或测量失败,页数未实测(不影响导出结果)
+          </p>
         </div>
       </div>
 
@@ -295,6 +343,25 @@ async function doExport(): Promise<void> {
 }
 
 .lbl {
+  font-size: var(--font-size-sm);
+  color: var(--text-disabled);
+}
+
+.result-words {
+  margin: 0;
+  font-size: var(--font-size-sm);
+  color: var(--text-secondary);
+}
+
+.result-warn {
+  margin: 0;
+  font-size: var(--font-size-sm);
+  color: var(--danger, #c0392b);
+  font-weight: 600;
+}
+
+.result-hint {
+  margin: 0;
   font-size: var(--font-size-sm);
   color: var(--text-disabled);
 }

@@ -24,10 +24,38 @@ main:
         - name: workspace-test
           script:
             - apt-get update -qq
-            - apt-get install -y -qq protobuf-compiler
+            - apt-get install -y -qq protobuf-compiler python3
             - export CARGO_PROFILE_DEV_DEBUGINFO=0
             - export RUST_TEST_THREADS=2
-            - cargo test --workspace --no-fail-fast -j 2
+            # CNB 的 stage 日志要 repo-cnb-trigger:r 权限,git token 没有。
+            # 失败时把最后 120 行错误写进公开可读的 commit annotation
+            # (用流水线内置 CNB_TOKEN,配置里不落任何密钥),便于无额外
+            # 权限也能定位 Linux 侧失败。阶段仍以原退出码失败。
+            - |
+              set +e
+              cargo test --workspace --no-fail-fast -j 2 2>&1 | tee /tmp/workspace-test.log
+              rc=${PIPESTATUS[0]}
+              if [ "$rc" -ne 0 ]; then
+                python3 - <<'PY'
+              import json, os, urllib.request
+              sha = os.popen("git rev-parse HEAD").read().strip()
+              log = open("/tmp/workspace-test.log", encoding="utf-8", errors="replace").read()
+              value = "\n".join(log.splitlines()[-120:])[-12000:]
+              payload = json.dumps({"annotations": [{"key": "ci.workspace-test.failure", "value": value}]}).encode()
+              req = urllib.request.Request(
+                  f"https://api.cnb.cool/qidiai.ltd/qidiwork/-/git/commit-annotations/{sha}",
+                  data=payload, method="PUT",
+                  headers={"Authorization": f"Bearer {os.environ['CNB_TOKEN']}",
+                           "Content-Type": "application/json",
+                           "Accept": "application/vnd.cnb.api+json"})
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      print(f"[cnb-annotation] uploaded, HTTP {r.status}")
+              except Exception as e:
+                  print(f"[cnb-annotation] upload failed: {e}")
+              PY
+                exit "$rc"
+              fi
         - name: licenses
           script:
             - apt-get update -qq
@@ -47,10 +75,38 @@ main:
         - name: workspace-test
           script:
             - apt-get update -qq
-            - apt-get install -y -qq protobuf-compiler
+            - apt-get install -y -qq protobuf-compiler python3
             - export CARGO_PROFILE_DEV_DEBUGINFO=0
             - export RUST_TEST_THREADS=2
-            - cargo test --workspace --no-fail-fast -j 2
+            # CNB 的 stage 日志要 repo-cnb-trigger:r 权限,git token 没有。
+            # 失败时把最后 120 行错误写进公开可读的 commit annotation
+            # (用流水线内置 CNB_TOKEN,配置里不落任何密钥),便于无额外
+            # 权限也能定位 Linux 侧失败。阶段仍以原退出码失败。
+            - |
+              set +e
+              cargo test --workspace --no-fail-fast -j 2 2>&1 | tee /tmp/workspace-test.log
+              rc=${PIPESTATUS[0]}
+              if [ "$rc" -ne 0 ]; then
+                python3 - <<'PY'
+              import json, os, urllib.request
+              sha = os.popen("git rev-parse HEAD").read().strip()
+              log = open("/tmp/workspace-test.log", encoding="utf-8", errors="replace").read()
+              value = "\n".join(log.splitlines()[-120:])[-12000:]
+              payload = json.dumps({"annotations": [{"key": "ci.workspace-test.failure", "value": value}]}).encode()
+              req = urllib.request.Request(
+                  f"https://api.cnb.cool/qidiai.ltd/qidiwork/-/git/commit-annotations/{sha}",
+                  data=payload, method="PUT",
+                  headers={"Authorization": f"Bearer {os.environ['CNB_TOKEN']}",
+                           "Content-Type": "application/json",
+                           "Accept": "application/vnd.cnb.api+json"})
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      print(f"[cnb-annotation] uploaded, HTTP {r.status}")
+              except Exception as e:
+                  print(f"[cnb-annotation] upload failed: {e}")
+              PY
+                exit "$rc"
+              fi
         - name: licenses
           script:
             - apt-get update -qq

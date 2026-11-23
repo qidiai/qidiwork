@@ -41,6 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - GitHub Actions CI/CD workflow (ci.yml)
 - This CHANGELOG.md
+- Bid export now measures real page/word counts via local WPS COM after export, with an optional page-count red line (`max_pages`): the export dialog gained a red-line input, and results show measured pages/words plus an over-limit warning; measurement degrades gracefully (no blocking) when WPS is absent
 - tools/release/signpath-sign.py: SignPath Authenticode code signing (submit → poll approval → download signed artifact), stdlib-only HTTP
 - tools/release/test_signpath_sign.py: local mock self-test for the signing tool (7 cases)
 - docs/ops/code-signing.md: signing runbook (application, configuration, ordering rule, troubleshooting)

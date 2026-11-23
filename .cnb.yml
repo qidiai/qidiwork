@@ -33,8 +33,9 @@ main:
             # 权限也能定位 Linux 侧失败。阶段仍以原退出码失败。
             - |
               set +e
-              cargo test --workspace --no-fail-fast -j 2 2>&1 | tee /tmp/workspace-test.log
-              rc=${PIPESTATUS[0]}
+              cargo test --workspace --no-fail-fast -j 2 > /tmp/workspace-test.log 2>&1
+              rc=$?
+              cat /tmp/workspace-test.log
               if [ "$rc" -ne 0 ]; then
                 python3 - <<'PY'
               import json, os, urllib.request
@@ -84,8 +85,9 @@ main:
             # 权限也能定位 Linux 侧失败。阶段仍以原退出码失败。
             - |
               set +e
-              cargo test --workspace --no-fail-fast -j 2 2>&1 | tee /tmp/workspace-test.log
-              rc=${PIPESTATUS[0]}
+              cargo test --workspace --no-fail-fast -j 2 > /tmp/workspace-test.log 2>&1
+              rc=$?
+              cat /tmp/workspace-test.log
               if [ "$rc" -ne 0 ]; then
                 python3 - <<'PY'
               import json, os, urllib.request

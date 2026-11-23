@@ -1358,6 +1358,18 @@ mod tests {
     use crate::terminal::DEFAULT_OUTPUT_BYTE_LIMIT;
     use cf_paths::AbsPathBuf;
 
+    /// Shell label used only in assertion diagnostics. Windows detection is
+    /// platform-specific; Unix tests just need a stable label.
+    #[cfg(not(unix))]
+    fn shell_name() -> &'static str {
+        cf_config::shell::detect_windows_shell().name()
+    }
+
+    #[cfg(unix)]
+    fn shell_name() -> &'static str {
+        "unix"
+    }
+
     struct TestNotifier {
         notifications: Mutex<Vec<acp::SessionNotification>>,
     }
@@ -1792,7 +1804,7 @@ mod tests {
                      did not run the sleep snippet and the release assertions \
                      below would pass vacuously",
                     markers.0.display(),
-                    cf_config::shell::detect_windows_shell().name(),
+                    shell_name(),
                 );
 
                 release_terminal(&session_id, &id).await;
@@ -1889,7 +1901,7 @@ mod tests {
                      this shell ({}) did not run the sleep snippet and the \
                      kill-all assertions below would pass vacuously",
                     normal_markers.0.display(),
-                    cf_config::shell::detect_windows_shell().name(),
+                    shell_name(),
                 );
                 assert!(
                     wait_for_marker(&bg_markers.0).await,
@@ -1897,7 +1909,7 @@ mod tests {
                      appeared, so this shell ({}) did not run the sleep snippet \
                      and the kill-all assertions below would pass vacuously",
                     bg_markers.0.display(),
-                    cf_config::shell::detect_windows_shell().name(),
+                    shell_name(),
                 );
 
                 // Mark one as backgrounded.
@@ -2134,7 +2146,7 @@ mod tests {
                      this shell and there is nothing to kill",
                     markers.0.display(),
                     MARKER_VISIBLE_DEADLINE.as_secs(),
-                    cf_config::shell::detect_windows_shell().name(),
+                    shell_name(),
                 );
 
                 // Kill — should reap the whole process group.
@@ -2268,7 +2280,7 @@ mod tests {
                      shell ({}) did not run the sleep snippet and the \
                      'untouched' assertion below would pass vacuously",
                     markers.0.display(),
-                    cf_config::shell::detect_windows_shell().name(),
+                    shell_name(),
                 );
 
                 // Kill all for session A (different session).

@@ -1,0 +1,65 @@
+# CNB(腾讯云原生构建)流水线 —— GitHub Actions 的国内镜像,两者刻意同构。
+#
+# 背景:GitHub 从开发网络 HTTPS 时通时断、SSH key 未注册到账号,CI 推不
+# 上去也连不稳;CNB 的 runner 在国内,承担同样的验证职责。
+# 改一边记得同步另一边(.github/workflows/ci.yml)。
+#
+# 与 GitHub 侧的差异(有意为之):
+# - Linux 容器(rust:1 + apt 装 protoc/python3);Windows 专属验证
+#   (WPS COM 页数实测)在 CI 上本就降级,仍归 GitHub 侧
+# - cargo deny 只查 licenses:全量检查会被 10 个未处理的 RUSTSEC
+#   advisory 挡红(清理是独立议题,尚未决策,见 CHANGELOG/会话记录)
+# - fmt / clippy 不上线:本 fork 上游基线不干净(GitHub 侧同为 advisory)
+# - 工具链由仓库里的 rust-toolchain.toml(stable)驱动,镜像只提供 rustup
+#
+# 内存纪律与 GitHub 侧一致:-j 2 + 关 dev debuginfo。4 核/16GB 上
+# -j 4 + debuginfo=2 编译 cf-mcp(rmcp+reqwest+rustls+axum 重泛型栈)
+# 会 rustc OOM 崩溃——2026-11-22 实测,详见 ci.yml 同款注释。
+
+main:
+  push:
+    - docker:
+        image: rust:1
+      stages:
+        - name: workspace-test
+          script:
+            - apt-get update -qq
+            - apt-get install -y -qq protobuf-compiler
+            - export CARGO_PROFILE_DEV_DEBUGINFO=0
+            - export RUST_TEST_THREADS=2
+            - cargo test --workspace --no-fail-fast -j 2
+        - name: licenses
+          script:
+            - apt-get update -qq
+            - apt-get install -y -qq protobuf-compiler
+            - cargo install cargo-deny --locked
+            - cargo deny check licenses
+        - name: prompt-template-drift
+          script:
+            - apt-get update -qq
+            - apt-get install -y -qq python3
+            - python3 crates/codegen/cf-agent/scripts/encrypt_templates.py
+            - git diff --exit-code -- crates/codegen/cf-agent/src/prompt/prompt_encrypted.rs
+  pull_request:
+    - docker:
+        image: rust:1
+      stages:
+        - name: workspace-test
+          script:
+            - apt-get update -qq
+            - apt-get install -y -qq protobuf-compiler
+            - export CARGO_PROFILE_DEV_DEBUGINFO=0
+            - export RUST_TEST_THREADS=2
+            - cargo test --workspace --no-fail-fast -j 2
+        - name: licenses
+          script:
+            - apt-get update -qq
+            - apt-get install -y -qq protobuf-compiler
+            - cargo install cargo-deny --locked
+            - cargo deny check licenses
+        - name: prompt-template-drift
+          script:
+            - apt-get update -qq
+            - apt-get install -y -qq python3
+            - python3 crates/codegen/cf-agent/scripts/encrypt_templates.py
+            - git diff --exit-code -- crates/codegen/cf-agent/src/prompt/prompt_encrypted.rs

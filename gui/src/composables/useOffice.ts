@@ -83,6 +83,33 @@ export async function openArtifact(card: ArtifactCard): Promise<void> {
   await invoke("office_open", { task: currentTask.value, name: card.name });
 }
 
+/** 在系统文件管理器中定位产物。 */
+export async function revealArtifact(card: ArtifactCard): Promise<void> {
+  await invoke("office_reveal_artifact", { task: currentTask.value, name: card.name });
+}
+
+/** 仅从面板移除登记（GUI sidecar 隐藏），保留磁盘文件。
+ * 不论 invoke 成败都重拉：后端可能已经写入隐藏登记后才失败
+ * （例如“删除文件”写登记成功、删文件失败），面板必须反映真实状态。 */
+export async function removeArtifact(card: ArtifactCard): Promise<void> {
+  const task = currentTask.value;
+  try {
+    await invoke("office_remove_artifact", { task, name: card.name });
+  } finally {
+    if (currentTask.value === task) await switchTask(task);
+  }
+}
+
+/** 删除实际文件并隐藏面板登记（manifest 不写）。 */
+export async function deleteArtifact(card: ArtifactCard): Promise<void> {
+  const task = currentTask.value;
+  try {
+    await invoke("office_delete_artifact", { task, name: card.name });
+  } finally {
+    if (currentTask.value === task) await switchTask(task);
+  }
+}
+
 /** 预览降级路径:直接按 task+name 唤起系统程序。 */
 export async function openPreviewArtifact(task: string, name: string): Promise<void> {
   await invoke("office_open", { task, name });

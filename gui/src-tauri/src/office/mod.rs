@@ -3,7 +3,9 @@
 //!
 //! 数据契约与 office-artifact 技能(card.py)完全对齐:
 //! `~/.qidi/office-workspaces/<task>/manifest.json` → `{task, artifacts:[...]}`。
-//! GUI 对 manifest **只读**(方案 v2 D3),写操作全走 agent/card.py。
+//! GUI 对 manifest **只读**。“仅从面板移除/删除文件”的隐藏登记写在同一
+//! 任务目录的 sidecar `<task>/.qidiwork-hidden.json`，避免与 card.py 的
+//! 并发 read-modify-write 抢写 manifest 造成丢更新。
 
 pub mod watch;
 
@@ -11,6 +13,7 @@ pub mod watch;
 pub mod bid;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -20,7 +23,8 @@ use serde::{Deserialize, Serialize};
 pub const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 
 pub const OPEN_ALLOWED_EXTENSIONS: &[&str] = &[
-    "docx", "doc", "xlsx", "xls", "pptx", "ppt", "pdf", "png", "jpg", "jpeg", "html", "md", "txt",
+    "docx", "doc", "xlsx", "xls", "pptx", "ppt", "pdf", "png", "jpg", "jpeg", "html", "md",
+    "markdown", "txt",
 ];
 
 /// 预览读取(office_read_file)专用白名单:在系统打开白名单上剔除 html。
@@ -356,7 +360,15 @@ pub fn list_workspaces(root: &Path) -> Vec<WorkspaceInfo> {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        let artifact_count = read_manifest(root, &name).map(|a| a.len()).unwrap_or(0);
+        let artifact_count = match visible_artifacts(root, &name) {
+            Ok(artifacts) => artifacts.len(),
+            Err(e) => {
+                // sidecar 损坏/超限/IO 错误:不能静默显示 0(会被误读成
+                // “工作区空了”)。记录错误留证,计数回退到原始 manifest。
+                tracing::error!(task = %name, error = %e, "读取隐藏登记失败,计数回退为原始 manifest");
+                read_manifest(root, &name).map(|a| a.len()).unwrap_or(0)
+            }
+        };
         list.push(WorkspaceInfo {
             name,
             artifact_count,
@@ -366,13 +378,15 @@ pub fn list_workspaces(root: &Path) -> Vec<WorkspaceInfo> {
     list
 }
 
-/// 解析某个任务的 manifest.json。文件不存在 → Ok(空);损坏 → Err。
-/// task 名是路径拼接边界:拒绝分隔符与 `..`。
+/// 解析某个任务的 manifest.json(**原始登记,不经 sidecar 过滤**)。
+/// 文件不存在 → Ok(空);损坏 → Err。
+/// task 名是路径拼接边界:拒绝分隔符 `/` `\`、盘符冒号 `:`、`.`、`..`
+/// 与空白名(见 `manifest_path`)。
+///
+/// 面板展示请用 [`visible_artifacts`];这里保留原始登记是为了让
+/// “打开/打开文件夹/删除”仍能按 task+name 解析到被隐藏的条目。
 pub fn read_manifest(root: &Path, task: &str) -> Result<Vec<ArtifactCard>, String> {
-    if task.contains(['/', '\\']) || task == ".." {
-        return Err(format!("非法 task 名: {task}"));
-    }
-    let path = root.join(task).join("manifest.json");
+    let path = manifest_path(root, task)?;
     // 大小上限:异常大的 manifest 视为异常,拒绝解析(防 DoS)
     if let Ok(meta) = std::fs::metadata(&path)
         && meta.len() > MAX_MANIFEST_BYTES
@@ -395,6 +409,193 @@ pub fn read_manifest(root: &Path, task: &str) -> Result<Vec<ArtifactCard>, Strin
     let manifest: ManifestFile =
         serde_json::from_str(&raw).map_err(|e| format!("解析 {} 失败: {e}", path.display()))?;
     Ok(manifest.artifacts)
+}
+
+static ATOMIC_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// GUI 侧隐藏登记互斥锁:同一个 sidecar 的读—改—写必须串行,
+/// 否则并发命令会互相覆盖已隐藏条目。
+static HIDDEN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// GUI 侧隐藏登记文件(放在任务工作区内,card.py 从不读写它)。
+const HIDDEN_FILE_NAME: &str = ".qidiwork-hidden.json";
+
+fn manifest_path(root: &Path, task: &str) -> Result<PathBuf, String> {
+    if task.contains(['/', '\\', ':']) || matches!(task, "." | "..") || task.trim().is_empty() {
+        return Err(format!("非法 task 名: {task}"));
+    }
+    Ok(root.join(task).join("manifest.json"))
+}
+
+/// `<task>/.qidiwork-hidden.json`:与 manifest 同目录,task 名同样做路径边界校验。
+fn hidden_path(root: &Path, task: &str) -> Result<PathBuf, String> {
+    Ok(manifest_path(root, task)?.with_file_name(HIDDEN_FILE_NAME))
+}
+
+/// sidecar 里的一条隐藏登记:按 manifest 条目的真实三元组记录,
+/// card.py 用新 `registered_at` 重新登记同一文件时会自然重新可见。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct HiddenEntry {
+    name: String,
+    path: String,
+    registered_at: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct HiddenFile {
+    #[serde(default)]
+    hidden: Vec<HiddenEntry>,
+}
+
+/// 读取 sidecar。文件不存在视为空;损坏/超限/IO 错误一律报错,
+/// 不静默按空处理(否则一次“移除”就会抹掉全部已有隐藏登记)。
+fn read_hidden(path: &Path) -> Result<HiddenFile, String> {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            if meta.len() > MAX_MANIFEST_BYTES {
+                return Err(format!(
+                    "{HIDDEN_FILE_NAME} 超过 {}MB 上限,拒绝解析",
+                    MAX_MANIFEST_BYTES / (1024 * 1024)
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HiddenFile::default()),
+        Err(e) => return Err(format!("读取 {HIDDEN_FILE_NAME} 失败: {e}")),
+    }
+    let raw =
+        std::fs::read_to_string(path).map_err(|e| format!("读取 {HIDDEN_FILE_NAME} 失败: {e}"))?;
+    serde_json::from_str(&raw)
+        .map_err(|e| format!("{HIDDEN_FILE_NAME} 已损坏(保留原文件供排查): {e}"))
+}
+
+/// 原子替换 sidecar:同目录临时文件 + rename,避免读到半截 JSON。
+fn write_hidden(path: &Path, hidden: &HiddenFile) -> Result<(), String> {
+    use std::io::Write as _;
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| "隐藏登记缺少父目录".to_string())?;
+    let seq = ATOMIC_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        ".qidiwork-hidden.tmp.{}.{}",
+        std::process::id(),
+        seq
+    ));
+    let bytes = serde_json::to_vec_pretty(hidden)
+        .map_err(|e| format!("序列化 {HIDDEN_FILE_NAME} 失败: {e}"))?;
+    let result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("写入 {} 失败: {e}", path.display()));
+    }
+    Ok(())
+}
+
+fn is_hidden(hidden: &HiddenFile, card: &ArtifactCard) -> bool {
+    hidden.hidden.iter().any(|h| {
+        h.name == card.name && h.path == card.path && h.registered_at == card.registered_at
+    })
+}
+
+/// 右侧面板可见的登记:manifest 减去 sidecar 中三元组命中的条目。
+/// `office_artifacts` / `list_workspaces` 都走这里,面板永远只看已登记成果。
+pub fn visible_artifacts(root: &Path, task: &str) -> Result<Vec<ArtifactCard>, String> {
+    let cards = read_manifest(root, task)?;
+    let hidden = read_hidden(&hidden_path(root, task)?)?;
+    Ok(cards
+        .into_iter()
+        .filter(|card| !is_hidden(&hidden, card))
+        .collect())
+}
+
+/// 已登记路径的“形态”校验:本地绝对路径 + 系统打开白名单扩展名。
+/// 不要求文件存在——文件可能已缺失或条目已被隐藏,但相对路径/UNC/
+/// 非白名单扩展名必须拒绝;存在性留到真正打开/删除时再查。
+fn validate_registered_path(path: &str) -> Result<(), String> {
+    let candidate = Path::new(path);
+    if !candidate.is_absolute() {
+        return Err(format!("manifest 登记了相对路径,拒绝: {path}"));
+    }
+    if !is_local_absolute(candidate) {
+        return Err(format!("仅允许本地盘符路径,拒绝: {path}"));
+    }
+    let ext = candidate
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !OPEN_ALLOWED_EXTENSIONS.contains(&ext.as_str()) {
+        return Err(format!("扩展名 .{ext} 不在白名单内,拒绝处理"));
+    }
+    Ok(())
+}
+
+/// 从右侧面板移除一个已登记产物。
+///
+/// `delete_file=false` 只在 sidecar 隐藏当前登记,磁盘文件保留;
+/// `true` 还会删除实际文件。顺序固定:校验路径 → 写 sidecar → 删文件。
+/// 删文件失败时 sidecar 已生效(面板已移除),错误向上抛给前端提示。
+///
+/// **manifest 全程只读**:card.py 仍在并发 read-modify-write 它,
+/// GUI 写回会丢更新。
+pub fn remove_artifact(
+    root: &Path,
+    task: &str,
+    name: &str,
+    delete_file: bool,
+) -> Result<(), String> {
+    let card = read_manifest(root, task)?
+        .into_iter()
+        .find(|c| c.name == name)
+        .ok_or_else(|| format!("产物 {name} 未登记于任务 {task}"))?;
+    validate_registered_path(&card.path)?;
+    // 删除才要求文件存在;只隐藏时文件已缺失也允许清理登记。
+    let target = if delete_file {
+        Some(open_allowed(&card.path)?)
+    } else {
+        None
+    };
+
+    let sidecar = hidden_path(root, task)?;
+    {
+        let _guard = HIDDEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut hidden = read_hidden(&sidecar)?;
+        let entry = HiddenEntry {
+            name: card.name,
+            path: card.path,
+            registered_at: card.registered_at,
+        };
+        if !hidden.hidden.contains(&entry) {
+            hidden.hidden.push(entry);
+        }
+        write_hidden(&sidecar, &hidden)?;
+    }
+
+    if let Some(path) = target {
+        std::fs::remove_file(&path)
+            .map_err(|e| format!("已从面板移除登记，但删除文件失败：{e}"))?;
+    }
+    Ok(())
+}
+
+/// 解析已登记产物并返回规范化路径，供“打开文件夹”使用。
+pub fn reveal_artifact_path(root: &Path, task: &str, name: &str) -> Result<PathBuf, String> {
+    let card = read_manifest(root, task)?
+        .into_iter()
+        .find(|c| c.name == name)
+        .ok_or_else(|| format!("产物 {name} 未登记于任务 {task}"))?;
+    validate_registered_path(&card.path)?;
+    // 实际定位到 Explorer 需要文件存在。
+    open_allowed(&card.path)
 }
 
 /// Windows:仅本地盘符绝对路径(Disk/VerbatimDisk 前缀)。
@@ -463,17 +664,38 @@ pub fn open_allowed_for_read(path: &str) -> Result<PathBuf, String> {
     Ok(canonical)
 }
 
-/// 用系统默认程序打开文件(fire-and-forget)。
+/// 用系统默认程序打开文件。
 /// 经 tauri-plugin-opener(ShellExecuteW 语义),**不经过 cmd.exe**——
 /// `cmd /c start` 对文件名做二次解析,& % ^ 等元字符即命令注入
-/// (k3 P1a 审计 P0)。
-pub fn open_in_system(path: &Path) {
-    let Some(path_str) = path.to_str() else {
-        tracing::warn!("打开失败:路径非 UTF-8: {path:?}");
-        return;
-    };
-    if let Err(e) = tauri_plugin_opener::open_path(path_str, None::<&str>) {
-        tracing::warn!("系统打开失败: {path_str}: {e}");
+/// (k3 P1a 审计 P0)。错误必须上抛,前端才能把“查看文件”失败提示给用户。
+pub fn open_in_system(path: &Path) -> Result<(), String> {
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| format!("打开失败:路径非 UTF-8: {path:?}"))?;
+    tauri_plugin_opener::open_path(path_str, None::<&str>)
+        .map_err(|e| format!("系统打开失败: {path_str}: {e}"))
+}
+
+/// 在系统文件管理器中定位产物。Windows 使用 Explorer 的 `/select,`，
+/// 其他平台退化为打开父目录。路径必须由 manifest 调解后再传入。
+pub fn reveal_in_system(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg("/select,")
+            .arg(path)
+            .spawn()
+            .map_err(|e| format!("打开文件夹失败: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let parent = path.parent().ok_or_else(|| "产物没有父目录".to_string())?;
+        let parent_str = parent
+            .to_str()
+            .ok_or_else(|| "产物目录不是 UTF-8".to_string())?;
+        tauri_plugin_opener::open_path(parent_str, None::<&str>)
+            .map_err(|e| format!("打开文件夹失败: {e}"))
     }
 }
 
@@ -788,12 +1010,393 @@ mod tests {
         assert!(read_manifest(&root, "../other").is_err());
         assert!(read_manifest(&root, "a\\b").is_err());
         assert!(read_manifest(&root, "..").is_err());
+        assert!(read_manifest(&root, ".").is_err());
+        assert!(read_manifest(&root, "C:").is_err());
+        assert!(read_manifest(&root, "").is_err());
     }
 
     #[test]
     fn read_manifest_missing_is_empty() {
         let root = fresh_root("missing");
         assert!(read_manifest(&root, "nope").unwrap().is_empty());
+    }
+
+    fn artifact_json(path: &Path, name: &str, registered_at: f64) -> serde_json::Value {
+        serde_json::json!({
+            "path": path.to_str().unwrap(),
+            "name": name,
+            "size": 4,
+            "mtime": 1.0,
+            "registered_at": registered_at,
+            "skill": "office",
+            "note": ""
+        })
+    }
+
+    fn sidecar_path(root: &Path, task: &str) -> PathBuf {
+        root.join(task).join(".qidiwork-hidden.json")
+    }
+
+    #[test]
+    fn hide_artifact_writes_sidecar_without_touching_manifest() {
+        let root = fresh_root("hide-sidecar");
+        let file = root.join("report.md");
+        fs::write(&file, "keep").unwrap();
+        let manifest = serde_json::json!({
+            "task": "default",
+            "custom": {"keep": true},
+            "artifacts": [artifact_json(&file, "report.md", 2.0)]
+        });
+        write_manifest(&root, "default", manifest.clone());
+
+        remove_artifact(&root, "default", "report.md", false).unwrap();
+
+        assert!(file.exists(), "仅从面板移除不能删除磁盘文件");
+        let raw = fs::read_to_string(root.join("default/manifest.json")).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&raw).unwrap(),
+            manifest,
+            "manifest 必须保持 GUI 未写入的原样"
+        );
+        let sidecar: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(sidecar_path(&root, "default")).unwrap())
+                .unwrap();
+        assert_eq!(sidecar["hidden"][0]["name"], "report.md");
+        assert_eq!(sidecar["hidden"][0]["path"], file.to_str().unwrap());
+        assert_eq!(sidecar["hidden"][0]["registered_at"], 2.0);
+        assert!(visible_artifacts(&root, "default").unwrap().is_empty());
+        let count = list_workspaces(&root)
+            .iter()
+            .find(|w| w.name == "default")
+            .unwrap()
+            .artifact_count;
+        assert_eq!(count, 0, "工作区计数也必须过滤隐藏登记");
+    }
+
+    #[test]
+    fn re_registration_with_new_registered_at_becomes_visible_again() {
+        let root = fresh_root("hide-reregister");
+        let file = root.join("report.md");
+        fs::write(&file, "keep").unwrap();
+        write_manifest(
+            &root,
+            "default",
+            serde_json::json!({
+                "task": "default",
+                "artifacts": [artifact_json(&file, "report.md", 2.0)]
+            }),
+        );
+        remove_artifact(&root, "default", "report.md", false).unwrap();
+        assert!(visible_artifacts(&root, "default").unwrap().is_empty());
+
+        // card.py 重新登记同一文件(新 registered_at):三元组不再命中,重新可见。
+        write_manifest(
+            &root,
+            "default",
+            serde_json::json!({
+                "task": "default",
+                "artifacts": [artifact_json(&file, "report.md", 3.0)]
+            }),
+        );
+        let visible = visible_artifacts(&root, "default").unwrap();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].registered_at, 3.0);
+        assert!(file.exists(), "隐藏登记不得影响磁盘文件");
+
+        let hidden = read_hidden(&sidecar_path(&root, "default")).unwrap();
+        assert!(
+            hidden.hidden.iter().any(|h| h.registered_at == 2.0),
+            "旧三元组必须保留在 sidecar 中"
+        );
+    }
+
+    #[test]
+    fn hidden_matches_name_path_and_registered_at_triple() {
+        let root = fresh_root("hide-triple");
+        let first = root.join("first").join("a.md");
+        let second = root.join("second").join("a.md");
+        fs::create_dir_all(first.parent().unwrap()).unwrap();
+        fs::create_dir_all(second.parent().unwrap()).unwrap();
+        fs::write(&first, "x").unwrap();
+        fs::write(&second, "x").unwrap();
+
+        write_manifest(
+            &root,
+            "default",
+            serde_json::json!({
+                "task": "default",
+                "artifacts": [
+                    artifact_json(&first, "a.md", 2.0),
+                    artifact_json(&second, "a.md", 2.0)
+                ]
+            }),
+        );
+        remove_artifact(&root, "default", "a.md", false).unwrap();
+
+        let visible = visible_artifacts(&root, "default").unwrap();
+        assert_eq!(visible.len(), 1, "同名不同路径的登记不能一起隐藏");
+        assert_eq!(visible[0].path, second.to_str().unwrap());
+
+        // 被隐藏的那条以新 registered_at 重新登记 → 重新可见。
+        write_manifest(
+            &root,
+            "default",
+            serde_json::json!({
+                "task": "default",
+                "artifacts": [
+                    artifact_json(&first, "a.md", 5.0),
+                    artifact_json(&second, "a.md", 2.0)
+                ]
+            }),
+        );
+        assert_eq!(visible_artifacts(&root, "default").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn delete_artifact_removes_file_but_keeps_manifest() {
+        let root = fresh_root("artifact-delete");
+        let file = root.join("report.docx");
+        fs::write(&file, "delete").unwrap();
+        write_manifest(
+            &root,
+            "default",
+            serde_json::json!({
+                "task": "default",
+                "artifacts": [artifact_json(&file, "report.docx", 2.0)]
+            }),
+        );
+
+        remove_artifact(&root, "default", "report.docx", true).unwrap();
+
+        assert!(!file.exists(), "删除文件模式必须移除实际文件");
+        assert_eq!(
+            read_manifest(&root, "default").unwrap().len(),
+            1,
+            "manifest 不得被 GUI 写回"
+        );
+        assert!(visible_artifacts(&root, "default").unwrap().is_empty());
+    }
+
+    #[test]
+    fn delete_file_failure_still_hides_and_reports_error() {
+        let root = fresh_root("artifact-delete-fail");
+        // 目录占用白名单扩展名:remove_file 必然失败,用于验证 sidecar 先落地。
+        let dir = root.join("locked.docx");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("child.txt"), "x").unwrap();
+        write_manifest(
+            &root,
+            "default",
+            serde_json::json!({
+                "task": "default",
+                "artifacts": [artifact_json(&dir, "locked.docx", 2.0)]
+            }),
+        );
+
+        let err = remove_artifact(&root, "default", "locked.docx", true).unwrap_err();
+        assert!(err.contains("删除文件失败"), "{err}");
+        assert!(dir.exists(), "删除失败时目录必须原样保留");
+        let hidden = read_hidden(&sidecar_path(&root, "default")).unwrap();
+        assert_eq!(hidden.hidden.len(), 1, "删文件失败前 sidecar 必须已生效");
+        assert!(visible_artifacts(&root, "default").unwrap().is_empty());
+    }
+
+    #[test]
+    fn corrupt_hidden_file_is_reported_not_treated_as_empty() {
+        let root = fresh_root("hidden-corrupt");
+        let file = root.join("report.md");
+        fs::write(&file, "x").unwrap();
+        write_manifest(
+            &root,
+            "default",
+            serde_json::json!({
+                "task": "default",
+                "artifacts": [artifact_json(&file, "report.md", 2.0)]
+            }),
+        );
+        let sidecar = sidecar_path(&root, "default");
+        fs::write(&sidecar, b"{not json").unwrap();
+
+        let err = visible_artifacts(&root, "default").unwrap_err();
+        assert!(err.contains("损坏"), "{err}");
+        assert!(remove_artifact(&root, "default", "report.md", false).is_err());
+        assert_eq!(
+            fs::read(&sidecar).unwrap(),
+            b"{not json",
+            "损坏文件必须原样保留供排查"
+        );
+        assert_eq!(
+            read_manifest(&root, "default").unwrap().len(),
+            1,
+            "manifest 不受 sidecar 损坏影响"
+        );
+    }
+
+    #[test]
+    fn list_workspaces_falls_back_to_raw_count_when_sidecar_corrupt() {
+        let root = fresh_root("hidden-list-corrupt");
+        let file = root.join("report.md");
+        fs::write(&file, "x").unwrap();
+        write_manifest(
+            &root,
+            "default",
+            serde_json::json!({
+                "task": "default",
+                "artifacts": [artifact_json(&file, "report.md", 2.0)]
+            }),
+        );
+        let sidecar = sidecar_path(&root, "default");
+        fs::write(&sidecar, b"{broken").unwrap();
+
+        let count = list_workspaces(&root)
+            .iter()
+            .find(|w| w.name == "default")
+            .unwrap()
+            .artifact_count;
+        assert_eq!(
+            count, 1,
+            "sidecar 损坏时不得静默计 0,必须回退原始 manifest 数量"
+        );
+        assert_eq!(
+            fs::read(&sidecar).unwrap(),
+            b"{broken",
+            "损坏 sidecar 必须原样保留供排查"
+        );
+    }
+
+    #[test]
+    fn oversized_hidden_file_is_rejected() {
+        let root = fresh_root("hidden-oversize");
+        write_manifest(
+            &root,
+            "default",
+            serde_json::json!({"task":"default","artifacts":[]}),
+        );
+        let sidecar = sidecar_path(&root, "default");
+        fs::write(&sidecar, vec![b' '; MAX_MANIFEST_BYTES as usize + 1]).unwrap();
+
+        let err = visible_artifacts(&root, "default").unwrap_err();
+        assert!(err.contains("上限"), "{err}");
+    }
+
+    #[test]
+    fn missing_hidden_file_means_nothing_hidden() {
+        let root = fresh_root("hidden-missing");
+        let file = root.join("report.md");
+        fs::write(&file, "x").unwrap();
+        write_manifest(
+            &root,
+            "default",
+            serde_json::json!({
+                "task": "default",
+                "artifacts": [artifact_json(&file, "report.md", 2.0)]
+            }),
+        );
+
+        assert_eq!(visible_artifacts(&root, "default").unwrap().len(), 1);
+        assert!(remove_artifact(&root, "default", "missing.md", false).is_err());
+        assert!(
+            !sidecar_path(&root, "default").exists(),
+            "未命中登记不得创建 sidecar"
+        );
+    }
+
+    #[test]
+    fn hidden_registration_still_validates_path_form() {
+        let root = fresh_root("hidden-form");
+        write_manifest(
+            &root,
+            "default",
+            serde_json::json!({
+                "task": "default",
+                "artifacts": [serde_json::json!({
+                    "path": "relative/report.md", "name": "report.md", "size": 4,
+                    "mtime": 1.0, "registered_at": 2.0, "skill": "office", "note": ""
+                })]
+            }),
+        );
+        assert!(
+            remove_artifact(&root, "default", "report.md", false).is_err(),
+            "相对路径必须拒绝"
+        );
+
+        let evil = root.join("payload.exe");
+        fs::write(&evil, "x").unwrap();
+        write_manifest(
+            &root,
+            "default",
+            serde_json::json!({
+                "task": "default",
+                "artifacts": [artifact_json(&evil, "payload.exe", 2.0)]
+            }),
+        );
+        assert!(
+            remove_artifact(&root, "default", "payload.exe", false).is_err(),
+            "非白名单扩展名必须拒绝"
+        );
+
+        // 文件缺失:隐藏仍可用(只要求路径形态合法)。
+        let missing = root.join("missing.md");
+        write_manifest(
+            &root,
+            "default",
+            serde_json::json!({
+                "task": "default",
+                "artifacts": [artifact_json(&missing, "missing.md", 2.0)]
+            }),
+        );
+        remove_artifact(&root, "default", "missing.md", false).unwrap();
+        assert!(visible_artifacts(&root, "default").unwrap().is_empty());
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn concurrent_hides_are_serialized_without_lost_updates() {
+        let root = fresh_root("hidden-concurrency");
+        let mut artifacts = Vec::new();
+        for index in 0..8 {
+            let name = format!("f{index}.md");
+            let path = root.join(&name);
+            fs::write(&path, "x").unwrap();
+            artifacts.push(artifact_json(&path, &name, 2.0));
+        }
+        write_manifest(
+            &root,
+            "default",
+            serde_json::json!({"task":"default","artifacts": artifacts}),
+        );
+
+        let root = std::sync::Arc::new(root);
+        let handles: Vec<_> = (0..8)
+            .map(|index| {
+                let root = root.clone();
+                std::thread::spawn(move || {
+                    remove_artifact(&root, "default", &format!("f{index}.md"), false).unwrap();
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let hidden = read_hidden(&sidecar_path(&root, "default")).unwrap();
+        assert_eq!(hidden.hidden.len(), 8, "并发隐藏不得丢更新");
+        assert!(visible_artifacts(&root, "default").unwrap().is_empty());
+    }
+
+    #[test]
+    fn markdown_extension_is_system_open_only() {
+        let root = fresh_root("markdown-ext");
+        let note = root.join("notes.markdown");
+        fs::write(&note, "# t").unwrap();
+        assert!(
+            open_allowed(note.to_str().unwrap()).is_ok(),
+            "markdown 必须在系统打开白名单内"
+        );
+        assert!(
+            open_allowed_for_read(note.to_str().unwrap()).is_err(),
+            "markdown 不进网页预览白名单"
+        );
     }
 
     /// schema 回归(k3 P1a 审计 §3):fixture 直接取 card.py 真实产出的

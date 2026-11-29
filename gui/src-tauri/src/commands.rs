@@ -930,10 +930,11 @@ pub async fn office_delete_workspace(app: AppHandle, task: String) -> Result<(),
 }
 
 /// 指定任务的产物卡片(右区;切换工作区/初始拉取)。
+/// 只返回已登记且未被 GUI 隐藏的条目(sidecar 过滤,见 visible_artifacts)。
 #[tauri::command]
 pub async fn office_artifacts(app: AppHandle, task: String) -> Result<Vec<ArtifactCard>, String> {
     let home = app.path().home_dir().ok().ok_or("无法解析主目录")?;
-    office::read_manifest(&office::workspaces_root(&home), &task)
+    office::visible_artifacts(&office::workspaces_root(&home), &task)
 }
 
 /// 用系统默认程序打开产物。签名是 (task, name) 而非裸路径(k3 P1a
@@ -949,8 +950,43 @@ pub async fn office_open(app: AppHandle, task: String, name: String) -> Result<(
         .find(|c| c.name == name)
         .ok_or_else(|| format!("产物 {name} 未登记于任务 {task}"))?;
     let canonical = office::open_allowed(&card.path)?;
-    office::open_in_system(&canonical);
-    Ok(())
+    // 系统打开失败必须上抛,前端才能提示(不再静默 fire-and-forget)。
+    office::open_in_system(&canonical)
+}
+
+/// 仅从右侧面板移除产物登记(GUI sidecar 隐藏),磁盘文件保留。
+#[tauri::command]
+pub async fn office_remove_artifact(
+    app: AppHandle,
+    task: String,
+    name: String,
+) -> Result<(), String> {
+    let home = app.path().home_dir().ok().ok_or("无法解析主目录")?;
+    office::remove_artifact(&office::workspaces_root(&home), &task, &name, false)
+}
+
+/// 删除已登记产物：先写 sidecar 隐藏登记，再删除实际文件。
+#[tauri::command]
+pub async fn office_delete_artifact(
+    app: AppHandle,
+    task: String,
+    name: String,
+) -> Result<(), String> {
+    let home = app.path().home_dir().ok().ok_or("无法解析主目录")?;
+    office::remove_artifact(&office::workspaces_root(&home), &task, &name, true)
+}
+
+/// 在系统文件管理器中定位已登记产物。
+#[tauri::command]
+pub async fn office_reveal_artifact(
+    app: AppHandle,
+    task: String,
+    name: String,
+) -> Result<(), String> {
+    let home = app.path().home_dir().ok().ok_or("无法解析主目录")?;
+    let root = office::workspaces_root(&home);
+    let canonical = office::reveal_artifact_path(&root, &task, &name)?;
+    office::reveal_in_system(&canonical)
 }
 
 /// 预览读取上限:标书正文 1-2MB 级,留足余量;超限引导走系统打开。

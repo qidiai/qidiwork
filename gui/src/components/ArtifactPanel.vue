@@ -1,38 +1,40 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
-import { initOffice, openArtifact, useOfficeState, type ArtifactCard } from "../composables/useOffice";
-import { openPreview, previewKey } from "../composables/usePreview";
-import { pushSystem, useAgentState } from "../composables/useAgent";
-import { documentsBySession, loadDocuments } from "../composables/useOfficeFiles";
+import { ref, watch } from "vue";
+import {
+  initOffice,
+  openArtifact,
+  revealArtifact,
+  removeArtifact,
+  deleteArtifact,
+  useOfficeState,
+  type ArtifactCard,
+} from "../composables/useOffice";
+import { openPreview, closePreview, previewKey } from "../composables/usePreview";
+import { pushSystem } from "../composables/useAgent";
 import { panelCollapsed, panelWidth, PANEL_MIN, PANEL_MAX } from "../composables/useUiLayout";
 
 const { currentTask, artifacts } = useOfficeState();
-const { sessionId, connected } = useAgentState();
-const documents = computed(() => documentsBySession.value[sessionId.value] ?? []);
-const documentError = ref("");
-const loading = ref(false);
 const opening = ref("");
+const revealing = ref("");
+const removing = ref("");
+const deleting = ref("");
+const deleteMenuFor = ref("");
 const unseen = ref(false);
 
-async function refreshDocuments(): Promise<void> {
-  const id = sessionId.value;
-  documentError.value = "";
-  if (!id || !connected.value) return;
-  loading.value = true;
-  try {
-    await loadDocuments(id);
-  } catch (e) {
-    if (sessionId.value === id) documentError.value = `资料列表读取失败：${String(e)}`;
-  } finally {
-    if (sessionId.value === id) loading.value = false;
-  }
-}
-watch([sessionId, connected], () => { loading.value = false; void refreshDocuments(); }, { immediate: true });
+// “查看文件”分流:只有 docx/xlsx/xls/pdf/md 走内部预览 Tab,其余格式
+// 交给系统默认程序。markdown 只加进系统打开白名单,不走网页预览。
+const previewExtensions = new Set(["docx", "xlsx", "xls", "pdf", "md"]);
+
 watch(() => artifacts.value.length, (count, previous) => {
   if (count > previous && panelCollapsed.value) unseen.value = true;
 });
 watch(panelCollapsed, (collapsed) => { if (!collapsed) unseen.value = false; });
 void initOffice();
+
+function canPreview(name: string): boolean {
+  const dot = name.lastIndexOf(".");
+  return dot >= 0 && previewExtensions.has(name.slice(dot + 1).toLowerCase());
+}
 
 async function open(card: ArtifactCard): Promise<void> {
   opening.value = card.path;
@@ -40,15 +42,75 @@ async function open(card: ArtifactCard): Promise<void> {
   catch (e) { pushSystem(`打开文件失败：${String(e)}`); }
   finally { opening.value = ""; }
 }
+
 function preview(card: ArtifactCard): void {
   openPreview({ key: previewKey(currentTask.value, card.name), task: currentTask.value, name: card.name });
 }
+
+/** 支持的类型进内部预览；其余类型直接用系统默认程序打开。 */
+async function view(card: ArtifactCard): Promise<void> {
+  if (canPreview(card.name)) preview(card);
+  else await open(card);
+}
+
+async function openFolder(card: ArtifactCard): Promise<void> {
+  revealing.value = card.path;
+  try { await revealArtifact(card); }
+  catch (e) { pushSystem(`打开文件夹失败：${String(e)}`); }
+  finally { revealing.value = ""; }
+}
+
+function toggleDeleteMenu(card: ArtifactCard): void {
+  deleteMenuFor.value = deleteMenuFor.value === card.path ? "" : card.path;
+}
+
+async function removeFromPanel(card: ArtifactCard): Promise<void> {
+  // 命令执行期间用户可能切换任务：只对发起时的任务生效。
+  const task = currentTask.value;
+  removing.value = card.path;
+  try {
+    await removeArtifact(card);
+    pushSystem(`已从面板移除「${card.name}」，文件仍保留在磁盘`);
+  } catch (e) {
+    // 后端可能已写隐藏登记后才失败（如删文件失败），提示保留。
+    pushSystem(`移除失败：${String(e)}`);
+  } finally {
+    // 当前任务未变才关闭该产物的预览 Tab（useOffice 已负责重拉列表）。
+    if (currentTask.value === task) closePreview(previewKey(task, card.name));
+    deleteMenuFor.value = "";
+    removing.value = "";
+  }
+}
+
+async function deleteFile(card: ArtifactCard): Promise<void> {
+  if (!window.confirm(`确定永久删除「${card.name}」吗？此操作不可恢复。`)) {
+    deleteMenuFor.value = "";
+    return;
+  }
+  const task = currentTask.value;
+  deleting.value = card.path;
+  try {
+    await deleteArtifact(card);
+    pushSystem(`已删除「${card.name}」`);
+  } catch (e) {
+    // 失败也可能已写隐藏登记（删文件失败），错误提示必须保留。
+    pushSystem(`删除失败：${String(e)}`);
+  } finally {
+    // 任务已切换时不关闭新任务里同名文件的预览。
+    if (currentTask.value === task) closePreview(previewKey(task, card.name));
+    deleteMenuFor.value = "";
+    deleting.value = "";
+  }
+}
+
 function sizeText(n: number): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
+
 function fileKind(name: string): string { return name.split(".").pop()?.toUpperCase() ?? "文件"; }
+
 function startResize(e: MouseEvent): void {
   const startX = e.clientX;
   const startW = panelWidth.value;
@@ -69,33 +131,27 @@ function startResize(e: MouseEvent): void {
   <aside v-else class="artifact-panel" aria-label="资料与成果">
     <div class="resize-handle" @mousedown="startResize"></div>
     <div class="panel-title">资料与成果<button class="collapse-btn" title="折叠资料与成果" @click="panelCollapsed = true">»</button></div>
-    <div class="panel-body">
-      <section class="file-section">
-        <div class="section-heading"><h2>参考资料 <span>{{ documents.length }}</span></h2><button v-if="sessionId && connected" class="text-btn" :disabled="loading" @click="refreshDocuments">{{ loading ? '读取中…' : '刷新' }}</button></div>
-        <p class="section-description">当前任务导入的文档副本</p>
-        <div v-if="documentError" class="file-error" role="alert">{{ documentError }}</div>
-        <ul v-if="documents.length" class="card-list">
-          <li v-for="doc in documents" :key="doc.path" class="reference-card">
-            <div class="card-head"><span class="file-type">{{ fileKind(doc.name) }}</span><span class="card-name" :title="doc.name">{{ doc.name }}</span></div>
-            <div class="card-meta">{{ sizeText(doc.size) }} · 本地副本</div>
-            <details class="file-location"><summary>查看保存位置</summary><p>{{ doc.path }}</p></details>
-          </li>
-        </ul>
-        <div v-else-if="!loading && !documentError" class="empty-state"><span class="empty-symbol">＋</span><p>把资料带进来</p><small>在输入框添加文档并发送后，<br>参考资料会保存在这里。</small></div>
-      </section>
+    <div class="panel-body" @click="deleteMenuFor = ''">
       <section class="file-section results-section">
         <div class="section-heading"><h2>成果文件 <span>{{ artifacts.length }}</span></h2></div>
-        <p class="section-description">{{ currentTask ? `文件分组：${currentTask}` : '完成后的文件，随时查看和编辑' }}</p>
+        <p class="section-description">只显示当前任务登记的交付文件</p>
         <ul v-if="artifacts.length" class="card-list">
-          <li v-for="card in artifacts" :key="card.path" class="card">
+          <li v-for="card in artifacts" :key="`${card.name}|${card.path}|${card.registered_at}`" class="card">
             <div class="card-head"><span class="file-type">{{ fileKind(card.name) }}</span><span class="card-name" :title="card.name">{{ card.name }}</span></div>
             <div class="card-meta">{{ sizeText(card.size) }}</div>
             <p v-if="card.note" class="card-note">{{ card.note }}</p>
-            <div class="card-actions"><button class="act" @click="preview(card)">查看预览</button><button class="act primary" :disabled="!!opening" title="使用电脑上的默认程序打开，例如 WPS 或 Office" @click="open(card)">{{ opening === card.path ? '打开中…' : '打开文件' }}</button></div>
-            <details class="file-location"><summary>查看保存位置</summary><p>{{ card.path }}</p></details>
+            <div class="card-actions">
+              <button class="act primary" :disabled="!!opening" title="支持预览的格式在应用内查看，其他格式用系统程序打开" @click="view(card)">{{ opening === card.path ? '打开中…' : '查看文件' }}</button>
+              <button class="act" :disabled="!!revealing" title="在文件资源管理器中定位文件" @click="openFolder(card)">{{ revealing === card.path ? '定位中…' : '打开文件夹' }}</button>
+              <button class="act danger" :disabled="!!removing || !!deleting" @click.stop="toggleDeleteMenu(card)">删除</button>
+            </div>
+            <div v-if="deleteMenuFor === card.path" class="delete-options" @click.stop>
+              <button :disabled="!!removing" @click="removeFromPanel(card)">{{ removing === card.path ? '移除中…' : '仅从面板移除' }}</button>
+              <button class="danger" :disabled="!!deleting" @click="deleteFile(card)">{{ deleting === card.path ? '删除中…' : '删除文件' }}</button>
+            </div>
           </li>
         </ul>
-        <div v-else class="empty-state"><span class="empty-symbol">▤</span><p>成果会出现在这里</p><small>预览后可以继续提修改意见，<br>也可以用 WPS / Office 编辑。</small></div>
+        <div v-else class="empty-state"><span class="empty-symbol">▤</span><p>成果会出现在这里</p><small>只展示任务登记的交付文件，<br>不会扫描工作区里的临时文件。</small></div>
       </section>
     </div>
   </aside>
@@ -115,27 +171,28 @@ function startResize(e: MouseEvent): void {
 .section-heading { display: flex; align-items: center; justify-content: space-between; }
 h2 { font-size: 13px; font-weight: 600; margin: 0; }
 h2 span { color: var(--text-secondary); margin-left: 6px; font-size: 12px; font-weight: 400; }
-.text-btn { border: 0; background: none; color: var(--accent); font-size: 12px; }
 .section-description { font-size: 12px; color: var(--text-secondary); margin: 8px 0 16px; overflow-wrap: anywhere; }
-.results-section { border-top: 1px solid var(--border); margin-top: 24px; padding-top: 24px; }
+.results-section { border-top: 0; margin-top: 0; padding-top: 0; }
 .card-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
-.card, .reference-card { border: 1px solid var(--border); border-radius: 9px; padding: 12px; background: var(--bg-panel); }
-.reference-card { background: var(--bg-base); border-color: transparent; }
-.card-head { display: flex; align-items: center; gap: 8px; }
+.card { border: 1px solid var(--border); border-radius: 9px; padding: 12px; background: var(--bg-panel); }
+.card-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .file-type { flex-shrink: 0; font-size: 10px; font-weight: 600; color: var(--accent); padding: 5px; border: 1px solid var(--accent-soft); border-radius: 4px; }
-.card-name { font-weight: 500; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card-name { min-width: 0; font-weight: 500; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .card-meta { margin-top: 8px; font-size: 11px; color: var(--text-secondary); }
 .card-note { font-size: 12px; line-height: 1.6; color: var(--text-secondary); overflow-wrap: anywhere; }
-.card-actions { display: flex; gap: 8px; margin-top: 12px; }
-.act { flex: 1; border: 1px solid var(--border); background: var(--bg-panel); border-radius: 6px; padding: 6px 4px; font-size: 12px; color: var(--text-secondary); }
+.card-actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin-top: 12px; }
+.act { min-width: 0; border: 1px solid var(--border); background: var(--bg-panel); border-radius: 6px; padding: 6px 2px; font-size: 12px; color: var(--text-secondary); }
 .act.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.act.danger { color: var(--danger); }
 .act:disabled { opacity: .6; }
-.file-location { margin-top: 10px; font-size: 11px; color: var(--text-secondary); }
-.file-location summary { cursor: pointer; }
-.file-location p { user-select: text; overflow-wrap: anywhere; line-height: 1.6; }
+.delete-options { margin-top: 8px; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; display: flex; flex-direction: column; }
+.delete-options button { border: 0; border-bottom: 1px solid var(--border); background: var(--bg-base); color: var(--text-primary); padding: 8px; font-size: 12px; text-align: left; }
+.delete-options button:last-child { border-bottom: 0; }
+.delete-options button:hover { background: var(--accent-soft); }
+.delete-options button.danger { color: var(--danger); }
+.delete-options button:disabled { opacity: .6; }
 .empty-state { text-align: center; padding: 20px 10px; background: var(--bg-base); border-radius: 8px; color: var(--text-secondary); }
 .empty-symbol { font-size: 23px; color: #9caac0; }
 .empty-state p { font-size: 13px; margin: 10px 0 6px; }
 .empty-state small { font-size: 12px; line-height: 1.8; }
-.file-error { font-size: 12px; color: var(--danger); overflow-wrap: anywhere; }
 </style>

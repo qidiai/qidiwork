@@ -21,13 +21,17 @@ const DEFAULT_CLIENT_ID: &str = "qidi-code";
 
 // ----------------------------------------------------------- 路径与 scope --
 
-fn issuer() -> String {
-    std::env::var("QIDI_OAUTH2_ISSUER")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
+/// env 值 → 生效 issuer:空白(含纯空白)回退默认 HTTPS issuer,再去尾斜杠。
+/// 抽成纯函数便于单测(lib 测试禁 unsafe,无法安全改写 env)。
+fn resolve_issuer(raw: Option<String>) -> String {
+    raw.filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_ISSUER.to_string())
         .trim_end_matches('/')
         .to_string()
+}
+
+fn issuer() -> String {
+    resolve_issuer(std::env::var("QIDI_OAUTH2_ISSUER").ok())
 }
 
 fn client_id() -> String {
@@ -37,11 +41,42 @@ fn client_id() -> String {
         .unwrap_or_else(|| DEFAULT_CLIENT_ID.to_string())
 }
 
+/// 校验最终 issuer:scheme 必须为 https 且 host 存在(用 reqwest::Url::parse
+/// 解析,避免手写字符串判断漏掉 userinfo/端口等边角)。空白 env 已回退默认
+/// HTTPS issuer,故默认值天然通过。错误文案同时点名环境变量与 https://,
+/// 便于用户定位配置问题。
+fn validate_issuer(raw: &str) -> Result<String, String> {
+    let parsed = reqwest::Url::parse(raw).map_err(|e| {
+        format!(
+            "QIDI_OAUTH2_ISSUER 无效({e}):必须是 https:// 开头的完整 URL,如 https://api.qidiai.ltd"
+        )
+    })?;
+    if parsed.scheme() != "https" {
+        return Err(format!(
+            "QIDI_OAUTH2_ISSUER 必须使用 https://(当前为 {raw}),拒绝降级到明文 issuer"
+        ));
+    }
+    if parsed.host_str().is_none_or(|h| h.is_empty()) {
+        return Err(format!(
+            "QIDI_OAUTH2_ISSUER 缺少 host:无法解析出 https:// 的主机名({raw})"
+        ));
+    }
+    Ok(raw.to_string())
+}
+
+/// 读取并校验当前生效的 issuer(env 空白回退默认 HTTPS issuer)。
+fn validated_issuer() -> Result<String, String> {
+    validate_issuer(&issuer())
+}
+
 /// 内核默认 issuer 是 auth.x.ai,与 GUI 的 api.qidiai.ltd scope 不一致;
 /// spawn 内核前注入 GUI 解析好的 OAuth 配置,保证登录/退出/续期同一 scope。
-pub fn inject_oauth_env(cmd: &mut tokio::process::Command) {
-    cmd.env("QIDI_OAUTH2_ISSUER", issuer());
+/// 校验通过才注入;无效 issuer(如 http:// 或空 host)拒绝注入任何 OAuth env。
+pub fn inject_oauth_env(cmd: &mut tokio::process::Command) -> Result<(), String> {
+    let issuer = validated_issuer()?;
+    cmd.env("QIDI_OAUTH2_ISSUER", issuer);
     cmd.env("QIDI_OAUTH2_CLIENT_ID", client_id());
+    Ok(())
 }
 
 /// grok_home:与内核一致,`$QIDI_HOME` 优先,否则 `~/.qidi`。
@@ -120,19 +155,12 @@ pub struct AuthStatus {
 }
 
 /// 从 auth.json 读出当前 scope 的登录记录。文件缺失/无该 scope → None。
+/// 只接受精确 `{issuer}::{client_id}` 命中,不做单条记录兜底——兜底会在
+/// env 覆盖 issuer/client_id 与登录时不一致时误选他人登录态。
 fn read_stored(home: &Path) -> Option<StoredAuth> {
     let raw = std::fs::read_to_string(auth_json_path(home)).ok()?;
     let map: std::collections::BTreeMap<String, StoredAuth> = serde_json::from_str(&raw).ok()?;
-    if let Some(a) = map.get(&scope_key()) {
-        return Some(a.clone());
-    }
-    // 兜底:env 覆盖 issuer/client_id 与登录时不一致的老文件。仅当文件里恰好
-    // 只有一条记录时才取该项,避免多账号场景下误选他人登录态。
-    if map.len() == 1 {
-        map.into_values().next()
-    } else {
-        None
-    }
+    map.get(&scope_key()).cloned()
 }
 
 // ------------------------------------------------------------- 状态查询 --
@@ -247,6 +275,8 @@ async fn build_status(home: &Path) -> AuthStatus {
 #[tauri::command]
 pub async fn auth_status(app: AppHandle) -> Result<AuthStatus, String> {
     let home = app.path().home_dir().ok().ok_or("无法解析主目录")?;
+    // 发请求前拒绝非 HTTPS issuer,避免拿明文地址去拉 /v1/user。
+    validated_issuer()?;
     Ok(build_status(&home).await)
 }
 
@@ -287,6 +317,8 @@ fn looks_like_user_code(s: &str) -> bool {
 pub async fn auth_login(app: AppHandle) -> Result<(), String> {
     let program = resolve_program(&app);
     let home = app.path().home_dir().ok().ok_or("无法解析主目录")?;
+    // spawn 前拒绝无效 issuer:无效配置不启动登录子进程。
+    validated_issuer()?;
     let app2 = app.clone();
     tokio::spawn(async move {
         run_device_login(app2, program, home).await;
@@ -313,7 +345,18 @@ async fn run_device_login(app: AppHandle, program: String, home: PathBuf) {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    inject_oauth_env(&mut command);
+    if inject_oauth_env(&mut command).is_err() {
+        let _ = app.emit(
+            "auth-event",
+            AuthEvent {
+                phase: "error",
+                verification_uri: None,
+                user_code: None,
+                message: Some("OAuth issuer 配置无效,登录已中止".to_string()),
+            },
+        );
+        return;
+    }
     let mut child = match command.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -416,12 +459,14 @@ async fn run_device_login(app: AppHandle, program: String, home: PathBuf) {
 pub async fn auth_logout(app: AppHandle) -> Result<AuthStatus, String> {
     let program = resolve_program(&app);
     let home = app.path().home_dir().ok().ok_or("无法解析主目录")?;
+    // 启动子进程前拒绝无效 issuer,避免把明文 issuer 传给内核 logout。
+    validated_issuer()?;
     let mut command = Command::new(&program);
     command
         .arg("logout")
         .current_dir(&home)
         .stdin(std::process::Stdio::null());
-    inject_oauth_env(&mut command);
+    inject_oauth_env(&mut command)?;
     let out = command
         .output()
         .await
@@ -460,6 +505,73 @@ mod tests {
             Some("AB23-4CD5")
         );
         assert_eq!(code_from_uri("https://api.qidiai.ltd/activate"), None);
+    }
+
+    #[test]
+    fn read_stored_requires_exact_scope_key() {
+        let dir = std::env::temp_dir().join(format!(
+            "qidiwork-auth-read-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // read_stored 走 grok_home(home)/auth.json,与 auth_json_path 同源。
+        let path = auth_json_path(&dir);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let key = scope_key();
+
+        // 精确 scope 命中。
+        std::fs::write(
+            &path,
+            format!(r#"{{"{key}":{{"key":"tok","user_id":"u1"}}}}"#),
+        )
+        .unwrap();
+        let stored = read_stored(&dir).expect("精确 scope 应命中");
+        assert_eq!(stored.key, "tok");
+
+        // 单条记录但 scope 不匹配 → None(不再兜底)。
+        std::fs::write(&path, r#"{"https://other.example::cli":{"key":"tok2"}}"#).unwrap();
+        assert!(read_stored(&dir).is_none(), "scope 不匹配不得兜底");
+
+        // 多条记录且当前 scope 命中 → 取当前 scope。
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"https://other.example::cli":{{"key":"tok2"}},"{key}":{{"key":"tok3"}}}}"#
+            ),
+        )
+        .unwrap();
+        let stored = read_stored(&dir).expect("多记录也应命中当前 scope");
+        assert_eq!(stored.key, "tok3");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_issuer_rejects_non_https_and_bad_host() {
+        assert!(validate_issuer("https://api.qidiai.ltd").is_ok());
+        assert!(validate_issuer("https://sso.example.test/").is_ok());
+        // http:// 明文必须拒绝,且文案点名 QIDI_OAUTH2_ISSUER 与 https://。
+        let err = validate_issuer("http://api.qidiai.ltd").unwrap_err();
+        assert!(err.contains("QIDI_OAUTH2_ISSUER"), "{err}");
+        assert!(err.contains("https://"), "{err}");
+        // ftp 等其他 scheme 同样拒绝。
+        assert!(validate_issuer("ftp://api.qidiai.ltd").is_err());
+        // 无法解析的裸串。
+        assert!(validate_issuer("api.qidiai.ltd").is_err());
+        // https 但缺 host。
+        assert!(validate_issuer("https://").is_err());
+    }
+
+    /// 空白 env(含纯空白/空串/未设置)回退默认 HTTPS issuer,并去尾斜杠。
+    #[test]
+    fn resolve_issuer_falls_back_to_default_when_blank() {
+        assert_eq!(resolve_issuer(None), DEFAULT_ISSUER);
+        assert_eq!(resolve_issuer(Some("   ".to_string())), DEFAULT_ISSUER);
+        assert_eq!(resolve_issuer(Some("".to_string())), DEFAULT_ISSUER);
+        assert_eq!(
+            resolve_issuer(Some("https://sso.example.test/".to_string())),
+            "https://sso.example.test"
+        );
     }
 
     #[test]

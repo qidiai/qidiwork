@@ -10,10 +10,8 @@
 //!   `<app_data_dir>/onboarding_done`。前端 localStorage(`qidi.onboarded`)与
 //!   本文件**双写**;`shouldShowOnboarding()` 两处任一缺失即视为未完成。
 //!
-//! 纪律:`auth.rs` 为审计冻结文件(禁改),其 `read_stored` / scope-key 解析
-//! 为私有实现。本模块按**同源规则复刻**该逻辑(issuer/client_id/grok_home 的
-//! env 优先级、scope key 形状、单条记录兜底),不修改 `auth.rs`;access token
-//! 绝不下发前端。
+//! 纪律:issuer/client_id/grok_home 的 env 优先级与 scope key 形状同 auth.rs
+//! 规则(两模块独立实现,避免互相依赖);access token 绝不下发前端。
 
 use std::path::{Path, PathBuf};
 
@@ -58,6 +56,33 @@ fn scope_key() -> String {
     format!("{}::{}", issuer(), client_id())
 }
 
+/// 校验最终 issuer:scheme 必须为 https 且 host 存在(用 reqwest::Url::parse
+/// 解析)。空白 env 已回退默认 HTTPS issuer,故默认值天然通过。错误文案同时
+/// 点名环境变量与 https://,便于用户定位配置问题。
+fn validate_issuer(raw: &str) -> Result<String, String> {
+    let parsed = reqwest::Url::parse(raw).map_err(|e| {
+        format!(
+            "QIDI_OAUTH2_ISSUER 无效({e}):必须是 https:// 开头的完整 URL,如 https://api.qidiai.ltd"
+        )
+    })?;
+    if parsed.scheme() != "https" {
+        return Err(format!(
+            "QIDI_OAUTH2_ISSUER 必须使用 https://(当前为 {raw}),拒绝降级到明文 issuer"
+        ));
+    }
+    if parsed.host_str().is_none_or(|h| h.is_empty()) {
+        return Err(format!(
+            "QIDI_OAUTH2_ISSUER 缺少 host:无法解析出 https:// 的主机名({raw})"
+        ));
+    }
+    Ok(raw.to_string())
+}
+
+/// 读取并校验当前生效的 issuer(env 空白回退默认 HTTPS issuer)。
+fn validated_issuer() -> Result<String, String> {
+    validate_issuer(&issuer())
+}
+
 /// auth.json 里当前 scope 记录的脱敏投影(仅取登录判定/取 token 所需字段)。
 /// 未知字段被 serde 默认忽略(与真实 auth.json 的其余字段兼容)。
 #[derive(Debug, Clone, Deserialize)]
@@ -68,18 +93,12 @@ struct StoredAuth {
 }
 
 /// 从给定 auth.json 路径读当前 scope 的登录记录。文件缺失/无该 scope → None。
-/// 兜底:仅当文件里恰好只有一条记录时取该项(与 auth.rs 同规则,避免多账号误选)。
+/// 只接受精确 `{issuer}::{client_id}` 命中,不做单条记录兜底——兜底会在 env
+/// 覆盖 issuer/client_id 与登录时不一致时误选他人登录态。
 fn read_auth_json(path: &Path) -> Option<StoredAuth> {
     let raw = std::fs::read_to_string(path).ok()?;
     let map: std::collections::BTreeMap<String, StoredAuth> = serde_json::from_str(&raw).ok()?;
-    if let Some(a) = map.get(&scope_key()) {
-        return Some(a.clone());
-    }
-    if map.len() == 1 {
-        map.into_values().next()
-    } else {
-        None
-    }
+    map.get(&scope_key()).cloned()
 }
 
 /// 读取用户主目录下的 auth.json。
@@ -158,6 +177,8 @@ fn models_error(status: u16) -> String {
 #[tauri::command]
 pub async fn server_models(app: AppHandle) -> Result<Vec<ModelInfo>, String> {
     let home = app.path().home_dir().ok().ok_or("无法解析主目录")?;
+    // 发请求前拒绝非 HTTPS issuer,避免拿明文地址去拉 /v1/models。
+    validated_issuer()?;
     let stored = read_stored(&home)
         .filter(|s| !s.key.trim().is_empty())
         .ok_or_else(|| "未登录:请先登录 QIDI 账号后再选择模型".to_string())?;
@@ -310,16 +331,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 单条记录兜底:env 覆盖 issuer/client_id 与登录时不一致的老文件仍可命中。
+    /// 新语义:只接受精确 scope 命中;单条记录但 scope 不匹配 → None
+    /// (旧「单条兜底」已删除,避免 env 覆盖 issuer/client_id 后误选他人登录态)。
     #[test]
-    fn read_auth_json_single_entry_fallback() {
+    fn read_auth_json_requires_exact_scope_key() {
         let dir = temp_dir("auth-single");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("auth.json");
         std::fs::write(&path, r#"{"https://other.example::cli":{"key":"tok2"}}"#).unwrap();
-        let stored = read_auth_json(&path).expect("单条记录兜底命中");
-        assert_eq!(stored.key, "tok2");
+        assert!(
+            read_auth_json(&path).is_none(),
+            "单条记录但 scope 不匹配不得命中"
+        );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// issuer HTTPS 校验:https 带 host 通过;http/ftp/裸串/https 缺 host 拒绝,
+    /// 且错误文案点名 QIDI_OAUTH2_ISSUER 与 https://。
+    #[test]
+    fn validate_issuer_requires_https_with_host() {
+        assert!(validate_issuer("https://api.qidiai.ltd").is_ok());
+        assert!(validate_issuer("https://sso.example.test/").is_ok());
+        for bad in [
+            "http://api.qidiai.ltd",
+            "ftp://api.qidiai.ltd",
+            "api.qidiai.ltd",
+            "https://",
+        ] {
+            let err = validate_issuer(bad).unwrap_err();
+            assert!(err.contains("QIDI_OAUTH2_ISSUER"), "{err}");
+            assert!(err.contains("https://"), "{err}");
+        }
+    }
+
+    /// 空白 env 回退默认 HTTPS issuer,校验自然通过(issuer() 纯逻辑见 auth.rs
+    /// resolve_issuer 单测;本模块只覆盖校验本身)。
+    #[test]
+    fn validated_issuer_accepts_default_https_issuer() {
+        assert_eq!(validated_issuer().unwrap(), DEFAULT_ISSUER);
     }
 
     /// 门控契约(Rust 侧):完成标记文件是 shouldShowOnboarding 的两个输入

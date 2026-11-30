@@ -213,7 +213,7 @@ async function downloadUpdate(): Promise<void> {
     dlPath.value = res.path;
     dlVerified.value = res.verified;
     if (!res.verified) {
-      pushSystem("安装包已下载,但未通过签名校验;运行前请自行确认来源。");
+      pushSystem("安装包已下载,但未通过签名校验,不能运行。");
     }
   } catch (e) {
     dlError.value = String(e);
@@ -222,9 +222,14 @@ async function downloadUpdate(): Promise<void> {
   }
 }
 
-// 运行已下载的安装程序:后端只放行更新目录内的 .exe,前端不拼路径。
+// 运行已下载的安装程序:后端只放行更新目录内 verified 的 .exe,前端不拼路径。
+// 前端双保险(按钮已禁用),后端仍独立拒绝,不依赖前端。
 async function runUpdate(): Promise<void> {
   if (!dlPath.value) return;
+  if (!dlVerified.value) {
+    dlError.value = "未通过签名校验，不能运行。";
+    return;
+  }
   dlError.value = "";
   try {
     await invoke("run_downloaded_update", { path: dlPath.value });
@@ -348,11 +353,19 @@ onMounted(() => {
             <button v-if="!dlPath" class="btn" :disabled="dlBusy" @click="downloadUpdate">
               {{ dlBusy ? "下载中…" : "下载" }}
             </button>
-            <button v-else class="btn primary" @click="runUpdate">运行安装程序</button>
+            <button
+              v-else
+              class="btn primary"
+              :disabled="!dlVerified"
+              :title="!dlVerified ? '未通过签名校验，不能运行' : ''"
+              @click="runUpdate"
+            >
+              运行安装程序
+            </button>
             <button class="link-btn" @click.prevent="openUpdateUrl">用浏览器下载</button>
           </div>
           <p v-if="dlPath && !dlVerified" class="update-warn">
-            ⚠ 此安装包未通过签名校验，运行前请自行确认来源可信。
+            ⚠ 此安装包未通过签名校验，不能运行。
           </p>
           <p v-if="dlError" class="err">{{ dlError }}</p>
         </div>

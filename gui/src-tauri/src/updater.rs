@@ -19,6 +19,8 @@
 //! `verified=false`(当前发布链尚未配密钥,属过渡态);非空 → 签名缺失或不匹配
 //! 即**硬失败**,不留文件。
 
+use std::collections::HashMap;
+use std::io::Read;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -57,6 +59,63 @@ pub struct DownloadedUpdate {
     pub sha256: String,
     /// 是否通过 Ed25519 验签(无公钥或无清单 sha256 时为 false)。
     pub verified: bool,
+}
+
+/// 运行安装包所需的可信记录(fail-closed 链)。
+///
+/// 下载成功后由 [`UpdateRegistry`] 保存;`run_downloaded_update` 启动安装程序
+/// 前必须命中本记录,且 `verified=true`、重哈希与记录一致,否则一律拒绝。
+#[derive(Debug, Clone)]
+pub struct VerifiedUpdate {
+    /// 规范化后的落地路径字符串(`dunce::canonicalize` 后 `to_string_lossy`)。
+    pub path: String,
+    /// 落盘内容的 sha256(小写十六进制)。
+    pub sha256: String,
+    /// 实际字节数。
+    pub bytes: u64,
+    /// 是否通过 Ed25519 验签。
+    pub verified: bool,
+    /// 清单版本号。
+    pub version: String,
+}
+
+/// 下载成功记录表(Tauri 管理,`Mutex<HashMap<String, VerifiedUpdate>>`)。
+///
+/// 键与值内路径都用 `dunce::canonicalize(path).to_string_lossy().into_owned()`。
+/// 同一路径重复下载覆盖旧记录。
+#[derive(Default)]
+pub struct UpdateRegistry {
+    inner: std::sync::Mutex<HashMap<String, VerifiedUpdate>>,
+}
+
+impl UpdateRegistry {
+    /// 规范化路径(供键读写两侧使用)。
+    pub fn canonical_key(path: &str) -> Result<String, String> {
+        dunce::canonicalize(path)
+            .map(|p| p.to_string_lossy().into_owned())
+            .map_err(|e| format!("路径规范化失败 {path}: {e}"))
+    }
+
+    /// 下载成功后写入(覆盖旧记录)。
+    pub fn record(&self, path: &str, update: VerifiedUpdate) -> Result<(), String> {
+        let key = Self::canonical_key(path)?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "更新记录锁中毒".to_string())?;
+        guard.insert(key, update);
+        Ok(())
+    }
+
+    /// 取指定路径的记录副本(锁内只 clone,不跨锁持有)。
+    pub fn get(&self, path: &str) -> Result<Option<VerifiedUpdate>, String> {
+        let key = Self::canonical_key(path)?;
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| "更新记录锁中毒".to_string())?;
+        Ok(guard.get(&key).cloned())
+    }
 }
 
 // ---------------------------------------------------------------- 版本比较
@@ -428,16 +487,28 @@ pub async fn download_update_versioned(
 
 // ---------------------------------------------------------------- 运行安装包
 
-/// 运行已下载的安装程序。
+/// 规范化后的更新目录(`dunce::canonicalize`),用于校验安装包直落其下。
+fn canonical_update_dir() -> Result<PathBuf, String> {
+    dunce::canonicalize(update_dir()).map_err(|e| format!("更新目录不可用: {e}"))
+}
+
+/// 安装包运行前校验(fail-closed),可单测。
 ///
-/// 只允许 `%TEMP%\qidiwork-update\` **直接位于**其下、扩展名 `.exe` 的真实文件
-/// (canonicalize 后校验,防符号链接/`..` 逃逸),然后交给 tauri-plugin-opener
-/// (ShellExecuteW 语义,**不经过 cmd.exe**,避免命令注入)。
+/// 逐项校验(任一不满足返回明确错误,**不启动安装程序**):
 ///
-/// 用 `dunce::canonicalize` 而非 `Path::canonicalize`(工程约定:避免 Windows
-/// `\\?\` 前缀在系统外壳/日志里显示成怪路径)。
-pub fn run_downloaded_update(path: &str) -> Result<(), String> {
-    let dir = dunce::canonicalize(update_dir()).map_err(|e| format!("更新目录不可用: {e}"))?;
+/// 1. canonicalize 后必须**直接位于** `%TEMP%\qidiwork-update\` 下
+///    (防符号链接/`..` 逃逸);
+/// 2. 必须是 `.exe`;
+/// 3. `record` 必须存在(未下载/未登记路径一律拒绝);
+/// 4. `record.verified` 必须为 true;
+/// 5. 运行前重新计算文件 sha256,与 `record.sha256` 常量时间比较。
+///
+/// 全部通过 → 返回规范化后的 `PathBuf`(调用方再交给 opener)。
+pub fn prepare_update_run(
+    path: &str,
+    record: Option<VerifiedUpdate>,
+) -> Result<PathBuf, String> {
+    let dir = canonical_update_dir()?;
     let canon =
         dunce::canonicalize(path).map_err(|e| format!("安装包不存在或不可访问 {path}: {e}"))?;
     if canon.parent() != Some(dir.as_path()) {
@@ -451,10 +522,60 @@ pub fn run_downloaded_update(path: &str) -> Result<(), String> {
     if !is_exe {
         return Err("只允许运行 .exe 安装程序".to_string());
     }
-    let s = canon
-        .to_str()
-        .ok_or_else(|| "安装包路径非 UTF-8".to_string())?;
-    tauri_plugin_opener::open_path(s, None::<&str>).map_err(|e| format!("启动安装程序失败: {e}"))
+    let record = record.ok_or_else(|| "未找到该安装包的下载记录,拒绝运行(须先经更新链下载)".to_string())?;
+    if !record.verified {
+        return Err("安装包未通过签名校验(verified=false),拒绝运行".to_string());
+    }
+    // 重哈希:运行前重新计算文件 sha256,与记录比对(下载后、启动前的文件替换由此暴露)。
+    // 分块流式读取(默认 64 KiB),避免 512 MiB 级安装包整包进内存造成峰值。
+    let mut file = std::fs::File::open(&canon)
+        .map_err(|e| format!("读取安装包失败 {}: {e}", canon.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("读取安装包失败 {}: {e}", canon.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual_hex = hex_of(&hasher.finalize());
+    if !sha256_matches(&record.sha256, &actual_hex) {
+        return Err(format!(
+            "安装包重哈希不一致:记录 {} vs 实际 {},拒绝运行",
+            record.sha256, actual_hex
+        ));
+    }
+    Ok(canon)
+}
+
+/// 运行已下载的安装程序(fail-closed 链)。
+///
+/// 只允许 `%TEMP%\qidiwork-update\` **直接位于**其下、扩展名 `.exe` 的真实文件,
+/// 且必须命中 [`UpdateRegistry`] 中 `verified=true`、重哈希一致的可信记录;
+/// 任一不满足返回明确错误,**不启动安装程序**。校验与启动在
+/// `spawn_blocking` 中执行(避免阻塞 IPC 线程),锁外不持有 registry 锁。
+///
+/// 用 `dunce::canonicalize` 而非 `Path::canonicalize`(工程约定:避免 Windows
+/// `\\?\` 前缀在系统外壳/日志里显示成怪路径)。
+pub async fn run_downloaded_update(
+    path: &str,
+    registry: &UpdateRegistry,
+) -> Result<(), String> {
+    // 锁内只取 record 副本;校验、重哈希与 opener 都在 spawn_blocking 内执行。
+    let record = registry.get(path)?;
+    let owned_path = path.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let canon = prepare_update_run(&owned_path, record)?;
+        let s = canon
+            .to_str()
+            .ok_or_else(|| "安装包路径非 UTF-8".to_string())?;
+        tauri_plugin_opener::open_path(s, None::<&str>).map_err(|e| format!("启动安装程序失败: {e}"))
+    })
+    .await
+    .map_err(|e| format!("运行安装包任务失败: {e}"))?
 }
 
 #[cfg(test)]
@@ -753,11 +874,124 @@ mod tests {
         );
     }
 
+    // ---------------------------------------------------------- 运行前校验(fail-closed)
+
+    /// 构造一条合法的已验证记录(与落盘内容一致)。
+    fn verified_record(path: &str, bytes: &[u8], version: &str) -> VerifiedUpdate {
+        VerifiedUpdate {
+            path: path.to_string(),
+            sha256: sha256_hex(bytes),
+            bytes: bytes.len() as u64,
+            verified: true,
+            version: version.to_string(),
+        }
+    }
+
+    /// 在更新目录下写一个临时 `.exe` 文件,返回其路径与内容。
+    fn make_update_file(name: &str, bytes: &[u8]) -> PathBuf {
+        std::fs::create_dir_all(update_dir()).unwrap();
+        let target = update_dir().join(name);
+        std::fs::write(&target, bytes).unwrap();
+        target
+    }
+
     #[test]
     fn run_update_rejects_outside_dir() {
-        // 更新目录外 / 不存在的路径一律拒绝
-        assert!(run_downloaded_update("C:\\Windows\\System32\\cmd.exe").is_err());
+        // 更新目录外 / 不存在的路径一律拒绝(未命中记录前先被路径校验拦下)
+        assert!(prepare_update_run("C:\\Windows\\System32\\cmd.exe", None).is_err());
         let missing = update_dir().join("definitely-not-here.exe");
-        assert!(run_downloaded_update(&missing.to_string_lossy()).is_err());
+        assert!(prepare_update_run(&missing.to_string_lossy(), None).is_err());
+    }
+
+    #[test]
+    fn prepare_update_run_rejects_missing_record() {
+        // 文件在更新目录内且是 .exe,但没有下载记录 → 拒绝
+        let target = make_update_file(
+            &format!("no-record-{}.exe", std::process::id()),
+            b"hello-update",
+        );
+        let err = prepare_update_run(&target.to_string_lossy(), None).expect_err("无记录必须拒绝");
+        assert!(err.contains("下载记录"), "错误应指向缺记录: {err}");
+        let _ = std::fs::remove_file(&target);
+    }
+
+    #[test]
+    fn prepare_update_run_rejects_unverified() {
+        let target = make_update_file(
+            &format!("unverified-{}.exe", std::process::id()),
+            b"unverified-bytes",
+        );
+        let mut rec = verified_record(&target.to_string_lossy(), b"unverified-bytes", "0.1.13");
+        rec.verified = false;
+        let err =
+            prepare_update_run(&target.to_string_lossy(), Some(rec)).expect_err("verified=false 必须拒绝");
+        assert!(err.contains("verified"), "错误应说明未验证: {err}");
+        let _ = std::fs::remove_file(&target);
+    }
+
+    #[test]
+    fn prepare_update_run_rejects_sha_mismatch() {
+        let target = make_update_file(
+            &format!("sha-mismatch-{}.exe", std::process::id()),
+            b"content-here",
+        );
+        // 记录里放一个不同摘要
+        let rec = verified_record(&target.to_string_lossy(), b"other-content", "0.1.13");
+        let err = prepare_update_run(&target.to_string_lossy(), Some(rec))
+            .expect_err("重哈希不一致必须拒绝");
+        assert!(err.contains("重哈希"), "错误应说明摘要不符: {err}");
+        let _ = std::fs::remove_file(&target);
+    }
+
+    #[test]
+    fn prepare_update_run_rejects_non_exe() {
+        let target = make_update_file(
+            &format!("not-exe-{}.txt", std::process::id()),
+            b"not-an-exe",
+        );
+        let rec = verified_record(&target.to_string_lossy(), b"not-an-exe", "0.1.13");
+        let err = prepare_update_run(&target.to_string_lossy(), Some(rec)).expect_err("非 .exe 必须拒绝");
+        assert!(err.contains(".exe"), "错误应说明扩展名: {err}");
+        let _ = std::fs::remove_file(&target);
+    }
+
+    #[test]
+    fn prepare_update_run_ok_for_verified_and_hash_match() {
+        let bytes = b"trusted-installer-payload";
+        let target = make_update_file(
+            &format!("ok-run-{}.exe", std::process::id()),
+            bytes,
+        );
+        let rec = verified_record(&target.to_string_lossy(), bytes, "0.1.13");
+        let canon =
+            prepare_update_run(&target.to_string_lossy(), Some(rec)).expect("验证通过应 Ok");
+        assert!(canon.extension().and_then(|e| e.to_str()).unwrap_or("") == "exe");
+        let _ = std::fs::remove_file(&target);
+    }
+
+    #[test]
+    fn prepare_update_run_streams_multiple_chunks() {
+        // > 128 KiB(跨越多个 64 KiB 流式块):分块读取必须得到与整包一致的摘要。
+        let bytes: Vec<u8> = (0..(128 * 1024 + 17))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let target = make_update_file(
+            &format!("stream-run-{}.exe", std::process::id()),
+            &bytes,
+        );
+        let rec = verified_record(&target.to_string_lossy(), &bytes, "0.1.13");
+        let canon =
+            prepare_update_run(&target.to_string_lossy(), Some(rec)).expect("跨块流式验证应 Ok");
+        assert!(canon.extension().and_then(|e| e.to_str()).unwrap_or("") == "exe");
+
+        // 跨块内容被改 1 字节(在第二个块内)也必须拒绝
+        let mut tampered = bytes.clone();
+        let idx = 64 * 1024 + 5;
+        tampered[idx] ^= 0x01;
+        let rec2 = verified_record(&target.to_string_lossy(), &tampered, "0.1.13");
+        let err = prepare_update_run(&target.to_string_lossy(), Some(rec2))
+            .expect_err("跨块摘要不符必须拒绝");
+        assert!(err.contains("重哈希"), "错误应说明摘要不符: {err}");
+        let _ = std::fs::remove_file(&target);
     }
 }

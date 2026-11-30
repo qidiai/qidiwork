@@ -1255,19 +1255,39 @@ pub async fn bid_export_md(
 ///
 /// 流式写盘 + 边写边算 sha256(不整包进内存),超限 / 摘要不符 / 验签失败
 /// 一律删除已下载文件并 Err;`sig` 是清单里的 base64 Ed25519 签名,
-/// 签名对象为 sha256 的 **32 字节原始摘要**。
+/// 签名对象为 sha256 的 **32 字节原始摘要**。成功后把下载结果写入
+/// [`crate::updater::UpdateRegistry`](fail-closed 链:运行阶段据此核验)。
 #[tauri::command]
 pub async fn download_gui_update(
     version: String,
     url: String,
     sha256: String,
     sig: Option<String>,
+    registry: State<'_, crate::updater::UpdateRegistry>,
 ) -> Result<crate::updater::DownloadedUpdate, String> {
-    crate::updater::download_update_versioned(&url, &sha256, sig.as_deref(), &version).await
+    let update =
+        crate::updater::download_update_versioned(&url, &sha256, sig.as_deref(), &version).await?;
+    // 登记可信记录(覆盖旧记录;键规范化失败不影响已下载文件,只上抛)
+    let record = crate::updater::VerifiedUpdate {
+        path: update.path.clone(),
+        sha256: update.sha256.clone(),
+        bytes: update.bytes,
+        verified: update.verified,
+        version,
+    };
+    registry.record(&update.path, record)?;
+    Ok(update)
 }
 
-/// 运行已下载的安装程序:仅允许 `%TEMP%\qidiwork-update\` 下直接存放的 `.exe`。
+/// 运行已下载的安装程序(fail-closed 链)。
+///
+/// 仅允许 `%TEMP%\qidiwork-update\` 下直接存放的 `.exe`,且必须命中
+/// [`crate::updater::UpdateRegistry`] 中 `verified=true`、重哈希一致的可信记录;
+/// 后端独立拒绝,不依赖前端禁用。
 #[tauri::command]
-pub fn run_downloaded_update(path: String) -> Result<(), String> {
-    crate::updater::run_downloaded_update(&path)
+pub async fn run_downloaded_update(
+    path: String,
+    registry: State<'_, crate::updater::UpdateRegistry>,
+) -> Result<(), String> {
+    crate::updater::run_downloaded_update(&path, &registry).await
 }

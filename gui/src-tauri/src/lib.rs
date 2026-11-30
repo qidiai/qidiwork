@@ -166,7 +166,9 @@ pub fn run() -> i32 {
         })
         .manage(commands::AgentState::default())
         .manage(commands::BridgeState::default())
-        .manage(commands::OfficeState::default());
+        .manage(commands::OfficeState::default())
+        // 更新链下载登记(fail-closed:运行安装包前据此核验 verified + 重哈希)
+        .manage(updater::UpdateRegistry::default());
 
     let app = match builder.build(tauri::generate_context!()) {
         Ok(app) => app,

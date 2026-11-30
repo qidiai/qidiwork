@@ -1960,5 +1960,180 @@ mod tests {
                 assert!(bridge.resolve_permission(12, "allow").is_err());
             }
         }
+
+        /// 不 spawn 后台任务的空桥:纯算术测试不必依赖 Tokio runtime。
+        fn blank() -> Arc<AcpBridge> {
+            let (_tx, rx) = mpsc::channel::<String>(1);
+            let transport = Arc::new(RecordingTransport {
+                lines: std::sync::Mutex::new(Some(rx)),
+                sent: std::sync::Mutex::new(Vec::new()),
+            });
+            let line_rx = transport.take_line_receiver().expect("取入站通道");
+            let bridge = Arc::new(AcpBridge {
+                transport,
+                next_id: AtomicU64::new(1),
+                initialized: AtomicBool::new(false),
+                pending: Arc::new(Mutex::new(HashMap::new())),
+                permission_ledger: Mutex::new(PermissionLedger::default()),
+                event_tx: broadcast::channel(EVENT_CAPACITY).0,
+                sessions: Mutex::new(Vec::new()),
+                model_states: Mutex::new(HashMap::new()),
+            });
+            drop(line_rx);
+            bridge
+        }
+
+        /// 手工造一条 prompt 预算账目:不启动真实 agent 也能验证暂停/恢复算术。
+        fn insert_budget(
+            bridge: &AcpBridge,
+            id: u64,
+            session_id: &str,
+            remaining: Duration,
+            running_since: Option<Instant>,
+        ) -> watch::Sender<()> {
+            let (tx, _) = watch::channel(());
+            bridge
+                .permission_ledger
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .prompts
+                .insert(id, PromptBudget {
+                    session_id: session_id.to_string(),
+                    remaining,
+                    running_since,
+                    changed: tx.clone(),
+                });
+            tx
+        }
+
+        #[test]
+        fn pause_charges_elapsed_time_and_stops_the_clock() {
+            let bridge = blank();
+            let now = Instant::now();
+            // 起跑点回拨 1s:已运行 1s,剩余应为 3s − 1s。
+            insert_budget(&bridge, 1, "s1", Duration::from_secs(3), Some(now - Duration::from_secs(1)));
+
+            bridge
+                .permission_ledger
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .pause("s1", now);
+
+            let (remaining, running_since) = {
+                let ledger = bridge
+                    .permission_ledger
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let budget = ledger.prompts.get(&1).expect("暂停不应摘掉预算账目");
+                (budget.remaining, budget.running_since)
+            };
+            // 剩余 = 3s − (暂停点 − 起跑点):已运行部分被扣掉,不是整段白跑。
+            assert!(
+                remaining >= Duration::from_millis(1600),
+                "剩余应约 2s,实际 {}ms",
+                remaining.as_millis()
+            );
+            assert!(
+                remaining <= Duration::from_millis(2060),
+                "剩余不得超过已扣除前值,实际 {}ms",
+                remaining.as_millis()
+            );
+            assert_eq!(running_since, None, "暂停后计时必须停摆");
+        }
+
+        #[test]
+        fn resume_keeps_remaining_budget_and_needs_no_permission() {
+            let bridge = blank();
+            insert_budget(&bridge, 1, "s1", Duration::from_millis(500), None);
+
+            let resumed = bridge
+                .permission_ledger
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .resume("s1", Instant::now());
+            assert_eq!(resumed.len(), 1, "恢复必须唤醒等待者");
+
+            let mut ledger = bridge
+                .permission_ledger
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let budget = ledger.prompts.get(&1).expect("恢复不应摘掉预算账目");
+            // 恢复是接着剩余预算跑,不是把 PROMPT_TIMEOUT 重新发一遍。
+            assert_eq!(budget.remaining, Duration::from_millis(500));
+            assert!(budget.running_since.is_some(), "恢复后必须重新起表");
+
+            ledger.prompts.clear();
+            ledger.permissions.insert(
+                7,
+                PermissionEntry {
+                    session_id: "s1".to_string(),
+                    option_ids: vec!["allow-once".to_string()],
+                },
+            );
+            ledger.prompts.insert(2, PromptBudget {
+                session_id: "s1".to_string(),
+                remaining: Duration::from_millis(500),
+                running_since: None,
+                changed: watch::channel(()).0,
+            });
+            assert!(
+                ledger.resume("s1", Instant::now()).is_empty(),
+                "同会话还有权限在途时恢复不得起表"
+            );
+            assert_eq!(
+                ledger.prompts.get(&2).expect("账目仍在").running_since,
+                None
+            );
+        }
+
+        /// 起一条 80ms 剩余预算、尚未启动计时的 `wait_prompt`。
+        /// 返回任务句柄与两端发送端(由调用方持有,才不会提前闭合应答/唤醒通道)。
+        fn begin_wait(
+            bridge: &Arc<AcpBridge>,
+        ) -> (
+            tokio::task::JoinHandle<Result<Result<serde_json::Value, (i64, String)>, ()>>,
+            oneshot::Sender<Result<serde_json::Value, (i64, String)>>,
+            watch::Sender<()>,
+        ) {
+            let (tx, rx) = oneshot::channel();
+            let (changed_tx, changed) = watch::channel(());
+            insert_budget(bridge, 1, "s1", Duration::from_millis(80), None);
+            let task = tokio::spawn({
+                let bridge = bridge.clone();
+                async move { bridge.wait_prompt(1, rx, changed).await }
+            });
+            (task, tx, changed_tx)
+        }
+
+        #[tokio::test]
+        async fn paused_budget_never_times_out_until_resumed() {
+            let bridge = blank();
+            let timeout = Duration::from_secs(2);
+
+            // 暂停中:remaining 80ms 已远超实际等待,预算不得提前超时。
+            let (mut task, tx, changed_tx) = begin_wait(&bridge);
+            let parked = tokio::time::timeout(timeout, &mut task).await;
+            assert!(
+                matches!(parked, Err(_)),
+                "暂停中的预算(80ms)已远超,却仍完成了等待"
+            );
+            task.abort();
+            drop(tx);
+            drop(changed_tx);
+
+            let (mut task, tx, changed_tx) = begin_wait(&bridge);
+            let notifications = bridge
+                .permission_ledger
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .resume("s1", Instant::now());
+            wake_prompts(notifications);
+            let finished = tokio::time::timeout(timeout, &mut task).await;
+            assert!(
+                matches!(finished, Ok(Ok(Err(())))),
+                "恢复后应按剩余 80ms 预算超时报 Err"
+            );
+            drop((tx, changed_tx));
+        }
     }
 }

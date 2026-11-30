@@ -267,6 +267,8 @@ interface SessionBucket {
   modelState: ModelState | null;
   /** 续接/崩溃恢复时的历史回放状态(未回放为 null) */
   replay: ReplayState | null;
+  /** 本会话最近一次回合失败原因(默认空串;回合错误可见,避免多会话串扰) */
+  lastError: string;
 }
 
 const buckets = ref<Record<string, SessionBucket>>({});
@@ -274,7 +276,9 @@ const activeId = ref<string>("");
 /** 最近一次成功新建的会话 id(仅 startSession 写入;恢复/切换不动)。 */
 const lastCreatedSessionId = ref<string>("");
 const connected = ref(false);
-const lastError = ref("");
+/** 恢复超时竞态墓碑:前端 pending 匹配 session_restored/session_restore_failed,
+ * 迟到的不匹配事件整体忽略,不切活动会话、不建桶、不回放、不同步工作区。 */
+const pendingRestore = ref<{ id: string; canceled: boolean } | null>(null);
 let messageId = 0;
 let listenersBound = false;
 
@@ -315,6 +319,7 @@ function ensureBucket(id: string): SessionBucket {
       usage: emptySessionUsage(),
       modelState: null,
       replay: null,
+      lastError: "",
     };
     // 先建桶再补挂暂存消息,保证响应式(读回代理再改)
     const bucket = buckets.value[id]!;
@@ -435,6 +440,26 @@ export function rememberSessionCwd(id: string, cwd: string): void {
 export function rememberSessionBinding(id: string, task?: string | null): void {
   if (!id || !task || removedSessionIds.value.has(id)) return;
   sessionTask.set(id, task);
+}
+
+/** 恢复超时竞态墓碑:取消当前 pending(sessionId 匹配才置 canceled,不清空 pending,
+ * 由随后的 session_restored 事件清空)。超时/失败时由调用方调用。 */
+export function cancelSessionResume(sessionId: string): void {
+  if (pendingRestore.value && pendingRestore.value.id === sessionId) {
+    pendingRestore.value.canceled = true;
+  }
+}
+
+/** 发起会话续接:先立前端 pending 墓碑再 invoke session_resume,确保任何
+ * session_restored 事件都必须匹配本次请求;IPC 失败则取消墓碑后原样抛出。 */
+export async function beginSessionResume(sessionId: string): Promise<void> {
+  pendingRestore.value = { id: sessionId, canceled: false };
+  try {
+    await invoke("session_resume", { sessionId });
+  } catch (e) {
+    cancelSessionResume(sessionId);
+    throw e;
+  }
 }
 
 /** 登记簿整表加载一次(并发去重:崩溃恢复会同时抛多个 session_restored)。 */
@@ -750,7 +775,10 @@ async function onAcpEvent(ev: AcpEvent) {
       if (isSessionBlocked(bucket.id)) break;
       const reason = ev.stop_reason ?? "";
       if (reason.startsWith("error:")) {
-        lastError.value = reason;
+        // 回合错误可见:在 isSessionBlocked 检查之后,写入所属桶的 lastError,
+        // 并补一条可见 system 消息(至少含原始 stop_reason),不再用全局 lastError。
+        bucket.lastError = reason;
+        pushBucketSystem(bucket, `任务出错:${reason}`);
         if (!isWindowFocused()) {
           // 出错恰是最需要召回的场景(k3 审计),失焦必通知
           notify("QIDI 办公工作台", "任务出错,点击窗口查看详情。");
@@ -803,6 +831,17 @@ async function onAcpEvent(ev: AcpEvent) {
     case "session_restored": {
       const id = ev.session_id;
       if (!id) break;
+      // 恢复超时竞态墓碑:有 pending 时只处理匹配事件;匹配但已取消 → 忽略并清空;
+      // 匹配且未取消 → 正常处理并清空;不匹配 → 忽略整个事件(不切会话/不建桶/
+      // 不回放/不同步工作区),防迟到事件抢走当前会话。
+      if (pendingRestore.value) {
+        if (pendingRestore.value.id !== id) break;
+        if (pendingRestore.value.canceled) {
+          pendingRestore.value = null;
+          break;
+        }
+        pendingRestore.value = null;
+      }
       // 删除中/已删除不复活:不建桶、不切视图、不回放
       if (isSessionBlocked(id)) break;
       const existing = bucketOf(id);
@@ -823,6 +862,10 @@ async function onAcpEvent(ev: AcpEvent) {
       break;
     }
     case "session_restore_failed": {
+      // 匹配 pending 时清空墓碑;非匹配不清空(不误清另一会话的恢复)。
+      if (pendingRestore.value && pendingRestore.value.id === ev.session_id) {
+        pendingRestore.value = null;
+      }
       const bucket = bucketOf(ev.session_id);
       const text = `会话 ${ev.session_id} 恢复失败:${ev.error ?? "未知原因"}`;
       if (bucket) pushBucketSystem(bucket, text);
@@ -872,6 +915,8 @@ async function doSend(
   images: PromptImage[] = [],
 ): Promise<boolean> {
   if (isSessionBlocked(bucket.id) || bucketOf(bucket.id) !== bucket) return false;
+  // 回合错误可见:下发前清空本会话上一回合的失败原因
+  bucket.lastError = "";
   // 无文本仅有图片时,转录区占位显示已发送图片数(避免空气泡)
   const display = text || (images.length ? `📎 已发送 ${images.length} 张图片` : "");
   bucket.messages.push({
@@ -1281,7 +1326,6 @@ export function useAgentState() {
     removedSessions: computed<string[]>(() => [...removedSessionIds.value]),
     /** 权限应答在途(对话框可据此禁用确认按钮,防双击竞态)。 */
     permissionSubmitting: computed(() => permissionSubmitting.value),
-    lastError,
     /** 活动会话的排队消息(回合进行中提交,待自动续跑)。 */
     queued: computed<QueuedMessage[]>(() => activeBucket()?.queue ?? []),
     /** 活动会话累计用量(token/成本/模型)。 */

@@ -6,6 +6,7 @@ import { ref, onMounted } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { probeDocx, renderDocx } from "../services/docxPreview";
 import { base64ToBytes } from "../services/bytes";
+import { handleLinkClick } from "../services/render";
 import { openPreviewArtifact } from "../composables/useOffice";
 import { pushSystem } from "../composables/useAgent";
 
@@ -70,7 +71,7 @@ onMounted(load);
       <p class="fallback-desc">{{ phase.message }}</p>
       <button class="open-btn" @click="openInSystem">用系统程序打开</button>
     </div>
-    <div v-show="phase.kind === 'done'" ref="containerRef" class="docx-container"></div>
+    <div v-show="phase.kind === 'done'" ref="containerRef" class="docx-container" @click="handleLinkClick" @auxclick="handleLinkClick"></div>
   </div>
 </template>
 

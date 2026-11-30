@@ -18,11 +18,17 @@ export interface ArtifactCard {
   registered_at: number;
   skill: string;
   note: string;
+  /** 卡片所属任务工作区(switchTask 拉取时写入;操作必须用它,不得回退全局)。 */
+  task?: string;
 }
 
 const workspaces = ref<WorkspaceInfo[]>([]);
 const currentTask = ref("");
 const artifacts = ref<ArtifactCard[]>([]);
+/** 最近一次产物拉取的失败原因(切换成功清空;拉取失败且仍为当前序号时写入)。 */
+const taskError = ref("");
+/** 任务切换序号:每次 switchTask 递增,陈旧响应/失败据此丢弃,不覆盖新视图。 */
+let taskSwitchSeq = 0;
 let bound = false;
 
 async function refreshWorkspaces(): Promise<void> {
@@ -51,10 +57,26 @@ export async function initOffice(): Promise<void> {
   }
 }
 
-/** 切换当前查看的工作区(产物视图)。 */
+/** 切换当前查看的工作区(产物视图)。同任务刷新不清空,不覆盖新产物视图。
+ * 内部捕获错误不 throw:失败时若仍为当前序号则清空产物并写 taskError。 */
 export async function switchTask(name: string): Promise<void> {
-  currentTask.value = name;
-  artifacts.value = await invoke<ArtifactCard[]>("office_artifacts", { task: name });
+  const seq = ++taskSwitchSeq;
+  const prev = currentTask.value;
+  // 与切换前不同或切换前为空 → 立即清空(避免旧任务产物残留);同任务刷新保留。
+  if (name !== prev || !prev) {
+    currentTask.value = name;
+    artifacts.value = [];
+  }
+  try {
+    const cards = await invoke<ArtifactCard[]>("office_artifacts", { task: name });
+    if (seq !== taskSwitchSeq) return; // 陈旧响应直接丢弃
+    artifacts.value = cards.map((c) => ({ ...c, task: name }));
+    taskError.value = "";
+  } catch (e) {
+    if (seq !== taskSwitchSeq) return; // 陈旧失败不写错误
+    artifacts.value = [];
+    taskError.value = `加载任务「${name}」成果失败：${String(e)}`;
+  }
 }
 
 /** 当前查看的工作区名(会话绑定取值:新建会话时优先复用它);空 = 未选。 */
@@ -80,19 +102,23 @@ export async function deleteWorkspace(name: string): Promise<void> {
 export async function openArtifact(card: ArtifactCard): Promise<void> {
   // office_open 按 (task, name) 服务端重读 manifest 校验(k3 P1a 审计 P1),
   // 不接受裸路径——传 card.path 会被拒绝。
-  await invoke("office_open", { task: currentTask.value, name: card.name });
+  // 操作必须使用卡片所属 task,不得回退全局 currentTask(旧卡片在新任务下串号)。
+  if (!card.task) throw new Error("产物卡片缺少所属任务,无法打开");
+  await invoke("office_open", { task: card.task, name: card.name });
 }
 
 /** 在系统文件管理器中定位产物。 */
 export async function revealArtifact(card: ArtifactCard): Promise<void> {
-  await invoke("office_reveal_artifact", { task: currentTask.value, name: card.name });
+  if (!card.task) throw new Error("产物卡片缺少所属任务,无法定位");
+  await invoke("office_reveal_artifact", { task: card.task, name: card.name });
 }
 
 /** 仅从面板移除登记（GUI sidecar 隐藏），保留磁盘文件。
  * 不论 invoke 成败都重拉：后端可能已经写入隐藏登记后才失败
  * （例如“删除文件”写登记成功、删文件失败），面板必须反映真实状态。 */
 export async function removeArtifact(card: ArtifactCard): Promise<void> {
-  const task = currentTask.value;
+  const task = card.task;
+  if (!task) throw new Error("产物卡片缺少所属任务,无法移除");
   try {
     await invoke("office_remove_artifact", { task, name: card.name });
   } finally {
@@ -102,7 +128,8 @@ export async function removeArtifact(card: ArtifactCard): Promise<void> {
 
 /** 删除实际文件并隐藏面板登记（manifest 不写）。 */
 export async function deleteArtifact(card: ArtifactCard): Promise<void> {
-  const task = currentTask.value;
+  const task = card.task;
+  if (!task) throw new Error("产物卡片缺少所属任务,无法删除");
   try {
     await invoke("office_delete_artifact", { task, name: card.name });
   } finally {
@@ -116,5 +143,5 @@ export async function openPreviewArtifact(task: string, name: string): Promise<v
 }
 
 export function useOfficeState() {
-  return { workspaces, currentTask, artifacts };
+  return { workspaces, currentTask, artifacts, taskError };
 }

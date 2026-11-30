@@ -2,7 +2,7 @@
 import { computed, onMounted, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { deleteSession, pushSystem, rememberSessionBinding, rememberSessionCwd, sendTask, startSession, switchSession, useAgentState, type SessionListItem } from "../composables/useAgent";
+import { beginSessionResume, cancelSessionResume, deleteSession, pushSystem, rememberSessionBinding, rememberSessionCwd, sendTask, startSession, switchSession, useAgentState, type SessionListItem } from "../composables/useAgent";
 import { deleteWorkspace, initOffice, switchTask, useOfficeState } from "../composables/useOffice";
 import { initSkills, installSkillsPackage, isOfficeSkill, useSkills, type SkillInfo } from "../composables/useSkills";
 import { closeAllPreviews } from "../composables/usePreview";
@@ -198,6 +198,9 @@ async function resumeSession(h: HistoryEntry): Promise<void> {
   window.clearTimeout(resumeWatchdog);
   resumeWatchdog = window.setTimeout(() => {
     if (!resuming.value) return;
+    // 超时后仍可能有迟到 session_restored 事件:前端墓碑标记取消,
+    // 该事件到达时被忽略,不抢走当前会话。
+    cancelSessionResume(h.session_id);
     resuming.value = false;
     resumingSessionId.value = "";
     resumeError.value = "恢复超时，请重试";
@@ -207,11 +210,12 @@ async function resumeSession(h: HistoryEntry): Promise<void> {
     // 同步产物面板时复用,免去额外拉取
     rememberSessionCwd(h.session_id, h.cwd);
     rememberSessionBinding(h.session_id, h.task);
-    await invoke("session_resume", { sessionId: h.session_id });
+    await beginSessionResume(h.session_id);
     // resolve 不做任何状态变更:等 session_restored 事件统一收尾
   } catch (e) {
     // 失败收尾:错误条保留后端原始文案,直到下次点击或手动 ×
     window.clearTimeout(resumeWatchdog);
+    cancelSessionResume(h.session_id);
     resuming.value = false;
     resumingSessionId.value = "";
     resumeError.value = String(e);

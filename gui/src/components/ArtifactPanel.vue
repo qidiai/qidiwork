@@ -13,13 +13,18 @@ import { openPreview, closePreview, previewKey } from "../composables/usePreview
 import { pushSystem } from "../composables/useAgent";
 import { panelCollapsed, panelWidth, PANEL_MIN, PANEL_MAX } from "../composables/useUiLayout";
 
-const { currentTask, artifacts } = useOfficeState();
+const { currentTask, artifacts, taskError } = useOfficeState();
 const opening = ref("");
 const revealing = ref("");
 const removing = ref("");
 const deleting = ref("");
 const deleteMenuFor = ref("");
 const unseen = ref(false);
+
+/** 删除菜单串键防护:同路径不同任务的两张卡片不共用同一菜单 key。 */
+function menuKey(card: ArtifactCard): string {
+  return `${card.task ?? ""}/${card.path}`;
+}
 
 // “查看文件”分流:只有 docx/xlsx/xls/pdf/md 走内部预览 Tab,其余格式
 // 交给系统默认程序。markdown 只加进系统打开白名单,不走网页预览。
@@ -44,7 +49,9 @@ async function open(card: ArtifactCard): Promise<void> {
 }
 
 function preview(card: ArtifactCard): void {
-  openPreview({ key: previewKey(currentTask.value, card.name), task: currentTask.value, name: card.name });
+  const task = card.task;
+  if (!task) { pushSystem("产物卡片缺少所属任务,无法预览"); return; }
+  openPreview({ key: previewKey(task, card.name), task, name: card.name });
 }
 
 /** 支持的类型进内部预览；其余类型直接用系统默认程序打开。 */
@@ -61,12 +68,13 @@ async function openFolder(card: ArtifactCard): Promise<void> {
 }
 
 function toggleDeleteMenu(card: ArtifactCard): void {
-  deleteMenuFor.value = deleteMenuFor.value === card.path ? "" : card.path;
+  const key = menuKey(card);
+  deleteMenuFor.value = deleteMenuFor.value === key ? "" : key;
 }
 
 async function removeFromPanel(card: ArtifactCard): Promise<void> {
-  // 命令执行期间用户可能切换任务：只对发起时的任务生效。
-  const task = currentTask.value;
+  // 命令执行期间用户可能切换任务:对卡片所属任务生效。
+  const task = card.task ?? "";
   removing.value = card.path;
   try {
     await removeArtifact(card);
@@ -87,7 +95,7 @@ async function deleteFile(card: ArtifactCard): Promise<void> {
     deleteMenuFor.value = "";
     return;
   }
-  const task = currentTask.value;
+  const task = card.task ?? "";
   deleting.value = card.path;
   try {
     await deleteArtifact(card);
@@ -135,6 +143,7 @@ function startResize(e: MouseEvent): void {
       <section class="file-section results-section">
         <div class="section-heading"><h2>成果文件 <span>{{ artifacts.length }}</span></h2></div>
         <p class="section-description">只显示当前任务登记的交付文件</p>
+        <div v-if="taskError" class="task-error" role="alert">{{ taskError }}</div>
         <ul v-if="artifacts.length" class="card-list">
           <li v-for="card in artifacts" :key="`${card.name}|${card.path}|${card.registered_at}`" class="card">
             <div class="card-head"><span class="file-type">{{ fileKind(card.name) }}</span><span class="card-name" :title="card.name">{{ card.name }}</span></div>
@@ -145,7 +154,7 @@ function startResize(e: MouseEvent): void {
               <button class="act" :disabled="!!revealing" title="在文件资源管理器中定位文件" @click="openFolder(card)">{{ revealing === card.path ? '定位中…' : '打开文件夹' }}</button>
               <button class="act danger" :disabled="!!removing || !!deleting" @click.stop="toggleDeleteMenu(card)">删除</button>
             </div>
-            <div v-if="deleteMenuFor === card.path" class="delete-options" @click.stop>
+            <div v-if="deleteMenuFor === menuKey(card)" class="delete-options" @click.stop>
               <button :disabled="!!removing" @click="removeFromPanel(card)">{{ removing === card.path ? '移除中…' : '仅从面板移除' }}</button>
               <button class="danger" :disabled="!!deleting" @click="deleteFile(card)">{{ deleting === card.path ? '删除中…' : '删除文件' }}</button>
             </div>
@@ -172,6 +181,7 @@ function startResize(e: MouseEvent): void {
 h2 { font-size: 13px; font-weight: 600; margin: 0; }
 h2 span { color: var(--text-secondary); margin-left: 6px; font-size: 12px; font-weight: 400; }
 .section-description { font-size: 12px; color: var(--text-secondary); margin: 8px 0 16px; overflow-wrap: anywhere; }
+.task-error { font-size: 12px; color: var(--danger); background: var(--bg-base); border: 1px solid var(--danger); border-radius: 6px; padding: 8px 10px; margin-bottom: 12px; overflow-wrap: anywhere; }
 .results-section { border-top: 0; margin-top: 0; padding-top: 0; }
 .card-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
 .card { border: 1px solid var(--border); border-radius: 9px; padding: 12px; background: var(--bg-panel); }

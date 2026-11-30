@@ -59,6 +59,10 @@ quick-xml = "0.42"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 sha2 = "0.10"
 ed25519-dalek = "2"
+# 跨进程文件锁(T4b):GUI 多实例串行化 config.toml 读改写,
+# 防止设置静默丢失(审计 C11)。仅 GUI 合作写者互斥;内核/TUI 等
+# 非合作写者的残余风险见 settings.rs 顶部注释。
+fs2 = "0.4"
 
 [target.'cfg(windows)'.dependencies]
 # 特性集对齐主工程 windows 0.62(见 G:\qidiwork\Cargo.toml workspace deps)

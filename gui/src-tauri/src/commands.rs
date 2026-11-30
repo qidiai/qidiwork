@@ -530,7 +530,11 @@ pub async fn agent_recover(
         guard.as_ref().map(|b| b.sessions()).unwrap_or_default()
     };
     if let Some(dir) = &data_dir {
-        for s in persist::load_sessions(dir) {
+        // T4b(审计 C15):load_sessions 读失败原样上抛——恢复失败不再删登记,
+        // 读错误也不再被当空列表。损坏文件已由 load_sessions 改名留证并返回 Err。
+        for s in persist::load_sessions(dir).map_err(|e| {
+            format!("读取会话登记失败(保留登记不删): {e}")
+        })? {
             let cwd = PathBuf::from(&s.cwd);
             // cwd 校验(k3 M4 审计 §3):不存在/非目录的登记项跳过
             if !cwd.is_dir() {
@@ -547,13 +551,11 @@ pub async fn agent_recover(
     let process = ensure_agent(&app, &agent).await?;
     let (new_bridge, restored, failed) =
         reconnect(Arc::clone(&process) as Arc<dyn AgentTransport>, sessions).await?;
-    // 恢复失败的会话从磁盘移除(下次 recover 不再撞同一堵墙)。
-    if let Some(dir) = &data_dir {
-        for (id, _) in &failed {
-            if let Err(e) = persist::remove_session(dir, id) {
-                tracing::warn!(session_id = %id, error = %e, "移除恢复失败会话失败");
-            }
-        }
+    // T4b(审计 C15):恢复失败**不再**从磁盘移除登记——失败可能只是瞬时
+    // 服务端/网络问题,下次 recover 仍可重试;仅明确永久不存在或用户删除
+    // 才移除。failed 仍用于前端事件上报。
+    for (id, err) in &failed {
+        tracing::warn!(session_id = %id, error = %err, "会话恢复失败(保留磁盘登记以便重试)");
     }
 
     // 挂事件转发(带新代际:替换后旧桥晚到事件被丢弃,k3 M3 审计 §5)。
@@ -760,7 +762,7 @@ pub async fn sessions_history(app: AppHandle) -> Result<Vec<PersistedSession>, S
         .app_data_dir()
         .ok()
         .ok_or("无法解析数据目录")?;
-    Ok(persist::load_sessions(&dir))
+    persist::load_sessions(&dir).map_err(|e| format!("读取会话登记失败: {e}"))
 }
 
 /// 记录会话标题(前端在会话首条 prompt 后调用;截断在前端做)。
@@ -797,6 +799,7 @@ pub async fn session_resume(
         .ok()
         .ok_or("无法解析数据目录")?;
     let s = persist::load_sessions(&dir)
+        .map_err(|e| format!("读取会话登记失败: {e}"))?
         .into_iter()
         .find(|s| s.session_id == session_id)
         .ok_or("会话未登记")?;
@@ -824,6 +827,9 @@ pub async fn session_resume(
 /// 不存在则新建;时间戳照 clear_sessions 的毫秒格式);随后从登记簿移除。
 /// 只删登记:原文件与内核转录都保留;删除成功后从桥上遗忘该会话(先尽力
 /// `cancel` 进行中的回合,`cancel` 仅尽力通知,不代表内核已完全停止)。
+///
+/// T4b:归档+删除全部在 `delete_session_with_archive` 的锁内完成,不再在
+/// 锁外做读改写;未登记返回错误,桥内状态保持原样。
 #[tauri::command]
 pub async fn session_delete(
     app: AppHandle,
@@ -833,27 +839,9 @@ pub async fn session_delete(
 ) -> Result<String, String> {
     let _lifecycle = bridge.lifecycle.lock().await;
     let dir = app.path().app_data_dir().ok().ok_or("无法解析数据目录")?;
-    let entry = persist::load_sessions(&dir)
-        .into_iter()
-        .find(|s| s.session_id == session_id)
-        .ok_or("会话未登记")?;
-    if archive {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let path = dir.join(format!("sessions-archive-{stamp}.json"));
-        let mut list: Vec<PersistedSession> = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
-        list.push(entry);
-        let json = serde_json::to_string_pretty(&list)
-            .map_err(|e| format!("归档序列化失败: {e}"))?;
-        std::fs::write(&path, json).map_err(|e| format!("归档写入失败: {e}"))?;
-    }
-    // 持久化成功后才遗忘:删除失败须桥内原样;不以 is_running 阻挡,进程已退出也要清登记。
-    persist::remove_session(&dir, &session_id).map_err(|e| format!("删除失败: {e}"))?;
+    // 锁内完成归档+删除并返回被删记录;失败(含 NotFound)时桥内原样。
+    let _entry = persist::delete_session_with_archive(&dir, &session_id, archive)
+        .map_err(|e| format!("删除失败: {e}"))?;
     let b = bridge.inner.lock().await.clone();
     if let Some(b) = b {
         let _ = b.cancel(&session_id);
@@ -867,7 +855,9 @@ pub async fn session_delete(
 #[tauri::command]
 pub async fn sessions_count(app: AppHandle) -> Result<usize, String> {
     let dir = app.path().app_data_dir().ok().ok_or("无法解析数据目录")?;
-    Ok(persist::load_sessions(&dir).len())
+    persist::load_sessions(&dir)
+        .map(|l| l.len())
+        .map_err(|e| format!("读取会话登记失败: {e}"))
 }
 
 /// 清空历史会话登记;archive=true 时先改名留档。仅清 GUI 登记簿,
@@ -880,11 +870,10 @@ pub async fn sessions_clear(
 ) -> Result<String, String> {
     let _lifecycle = bridge.lifecycle.lock().await;
     let dir = app.path().app_data_dir().ok().ok_or("无法解析数据目录")?;
-    let registered: Vec<String> = persist::load_sessions(&dir)
-        .into_iter()
-        .map(|s| s.session_id)
-        .collect();
-    let report = persist::clear_sessions(&dir, archive).map_err(|e| format!("清空失败: {e}"))?;
+    // T4b:clear_sessions 在锁内返回实际清空的 ID 列表,commands 据此清理
+    // 桥内状态(不再在锁外自行 load 读改写)。
+    let (registered, report) =
+        persist::clear_sessions(&dir, archive).map_err(|e| format!("清空失败: {e}"))?;
     let b = bridge.inner.lock().await.clone();
     if let Some(b) = b {
         for id in &registered {

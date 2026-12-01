@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use super::markdown::{detect_chapter_title, parse_chapter_markdown, parse_markdown_with, renumber};
 use super::model::{BidExportRequest, Chapter};
+use super::path_guard::{resolve_project_file, FileKind};
 use super::paths::{resolve_from, DEFAULT_STYLE_ID};
 use super::{BidError, BidResult};
 
@@ -182,62 +183,102 @@ pub fn validate_project(dir: &Path) -> BidResult<Vec<String>> {
 /// 章节文件路径列表：显式列表优先（缺文件即 Err），否则 `chapters/*.md` 文件名升序。
 fn chapter_paths(dir: &Path, manifest: &ProjectManifest) -> BidResult<Vec<PathBuf>> {
     if manifest.chapters.is_empty() {
-        let mut files = list_chapters_dir(&dir.join(CHAPTERS_DIR))?;
+        let files = list_chapters_dir(dir)?;
         if files.is_empty() {
             return Err(BidError::new("章节目录为空: chapters/"));
         }
-        return Ok(std::mem::take(&mut files));
+        return Ok(files);
     }
 
     let mut out = Vec::with_capacity(manifest.chapters.len());
     for rel in &manifest.chapters {
-        let path = join_rel(dir, rel);
-        if !path.is_file() {
-            return Err(BidError::new(format!(
-                "章节文件不存在: {}",
-                path.display()
-            )));
+        // 统一走守卫：绝对/`..`/逃逸等非法路径直接 Err；缺文件 → Err
+        match resolve_project_file(dir, rel, FileKind::Chapter)? {
+            Some(path) => out.push(path),
+            None => return Err(BidError::new(format!("章节文件不存在: {rel}"))),
         }
-        out.push(path);
     }
     Ok(out)
 }
 
-/// 清单里的相对路径（`chapters/01-…md`）按段拼到项目根：避免 Windows 上出现
-/// `proj\chapters/01.md` 这类混合分隔符；绝对路径原样采信。
-fn join_rel(dir: &Path, rel: &str) -> PathBuf {
-    let raw = Path::new(rel);
-    if raw.is_absolute() {
-        return raw.to_path_buf();
-    }
-    let mut path = dir.to_path_buf();
-    for seg in rel.split(['/', '\\']).filter(|s| !s.is_empty()) {
-        path.push(seg);
-    }
-    path
-}
-
 /// `chapters/` 下 `.md` 文件（文件名升序）；目录不存在按空处理（由调用方报"章节目录为空"）。
+///
+/// T4c：扫描前先 canonicalize 项目根与章节目录，验证章节目录在项目内且是目录；
+/// `read_dir` 后不再先 `is_file`，直接走守卫判存在/安全。
 fn list_chapters_dir(dir: &Path) -> BidResult<Vec<PathBuf>> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return Ok(Vec::new()),
+    let canon_root = dunce::canonicalize(dir).map_err(|e| {
+        BidError::new(format!("项目根目录无法解析: {}（{e}）", dir.display()))
+    })?;
+    if !canon_root.is_dir() {
+        return Err(BidError::new(format!("项目根目录不是目录: {}", dir.display())));
+    }
+    let chapters_dir = dir.join(CHAPTERS_DIR);
+    // 先 symlink_metadata 探测：NotFound → 空列表；其他 Err → 硬 Err（不吞 PermissionDenied）。
+    // 是 symlink → canonicalize 任何错误都硬 Err（悬空/loop 不得当空）。
+    let canon_chapters = match std::fs::symlink_metadata(&chapters_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(BidError::new(format!(
+                "章节目录无法访问: {}（{e}）；请检查目录权限",
+                chapters_dir.display()
+            )))
+        }
+        Ok(meta) if meta.is_symlink() => dunce::canonicalize(&chapters_dir).map_err(|e| {
+            BidError::new(format!(
+                "章节目录符号链接无法解析: {}（{e}）；请修复悬空或循环符号链接",
+                chapters_dir.display()
+            ))
+        })?,
+        Ok(_) => match dunce::canonicalize(&chapters_dir) {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => {
+                return Err(BidError::new(format!(
+                    "章节目录无法解析: {}（{e}）；请检查目录权限",
+                    chapters_dir.display()
+                )))
+            }
+        },
     };
+    if !canon_chapters.is_dir() {
+        return Err(BidError::new(format!(
+            "章节目录不是目录: {}；请将 chapters/ 指向一个目录",
+            chapters_dir.display()
+        )));
+    }
+    if !canon_chapters.starts_with(&canon_root) {
+        return Err(BidError::new(format!(
+            "章节目录逃逸出项目: {}；请将 chapters/ 保留在项目内",
+            chapters_dir.display()
+        )));
+    }
+
+    let entries = std::fs::read_dir(&canon_chapters).map_err(|e| {
+        BidError::new(format!(
+            "读取章节目录失败: {}（{e}）；请检查目录读取权限",
+            canon_chapters.display()
+        ))
+    })?;
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     for entry in entries {
-        let entry = entry.map_err(|e| BidError::new(format!("读取章节目录失败: {e}")))?;
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let is_md = path
+        let entry = entry.map_err(|e| {
+            BidError::new(format!("读取章节目录条目失败: {e}；请检查目录读取权限"))
+        })?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy().into_owned();
+        // 只收 .md；守卫直接判存在/安全（不再先 is_file）
+        let is_md = Path::new(&name_str)
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("md"));
         if !is_md {
             continue;
         }
-        files.push((entry.file_name().to_string_lossy().into_owned(), path));
+        let rel = format!("{CHAPTERS_DIR}/{name_str}");
+        match resolve_project_file(&canon_root, &rel, FileKind::Chapter)? {
+            Some(path) => files.push((name_str, path)),
+            None => continue, // read_dir 已列出，理论上不会缺
+        }
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(files.into_iter().map(|(_, p)| p).collect())
@@ -649,6 +690,109 @@ mod tests {
         let manifest = load_manifest(&dir).unwrap();
         assert_eq!(manifest.max_pages, Some(50));
         assert!(manifest.strict_images);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T4c：manifest 章节含 `..` 或根路径 → 守卫拒绝（硬错误）。
+    #[test]
+    fn manifest_dotdot_or_rooted_chapter_rejected() {
+        for bad in ["../escape.md", r"\escape.md"] {
+            let dir = tmp_project("manifest-bad");
+            write_manifest(&dir, vec![bad.to_string()]);
+            let err = build_request(&dir, true).unwrap_err();
+            assert!(
+                err.to_string().contains("章节文件路径非法"),
+                "bad={bad} 应拒绝: {err}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// T4c：老式 `##` 章节文件缺图仍硬错误（旧语义 strict）。
+    #[test]
+    fn legacy_h2_missing_image_is_hard_error() {
+        let dir = tmp_project("legacy-img");
+        write_manifest(&dir, vec!["chapters/01-ch1.md".to_string()]);
+        write_chapter(
+            &dir,
+            "01-ch1.md",
+            "## 工程概况\n\n![平面布置](assets/nope.png)\n",
+        );
+        let err = build_request(&dir, true).unwrap_err();
+        assert!(
+            err.to_string().contains("图片不存在"),
+            "老式 ## 缺图仍硬错误: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T4c：chapters 目录 junction/symlink 逃逸出项目 → Err。
+    /// 创建 Windows junction/symlink；返回是否真正创建成功（status.success）。
+    #[cfg(windows)]
+    fn create_link(link: &Path, target: &Path, args: &[&str]) -> bool {
+        let mut full: Vec<String> = vec!["cmd".to_string(), "/C".to_string(), "mklink".to_string()];
+        full.extend(args.iter().map(|s| s.to_string()));
+        full.push(link.to_str().unwrap().to_string());
+        full.push(target.to_str().unwrap().to_string());
+        match std::process::Command::new("cmd").args(&full).output() {
+            Ok(out) => out.status.success(),
+            Err(e) => {
+                eprintln!("project: 创建链接命令执行失败: {e}");
+                false
+            }
+        }
+    }
+
+    #[test]
+    fn chapters_junction_escape_rejected() {
+        let dir = tmp_project("chapters-escape");
+        write_manifest(&dir, Vec::new()); // 走目录扫描
+        let chapters = dir.join(CHAPTERS_DIR);
+        let outside =
+            std::env::temp_dir().join(format!("qidi-bid-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).unwrap();
+        #[cfg(windows)]
+        {
+            if !create_link(&chapters, &outside, &["/J"]) {
+                eprintln!("project: 跳过 chapters junction 测试（mklink /J 未成功）");
+                let _ = std::fs::remove_dir_all(&dir);
+                let _ = std::fs::remove_dir_all(&outside);
+                return;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::symlink;
+            let _ = symlink(&outside, &chapters);
+        }
+        let err = build_request(&dir, true);
+        assert!(err.is_err(), "chapters junction 逃逸应 Err: {:?}", err);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// R1-3：chapters 为悬空 symlink → 硬 Err（不吞成空列表）。
+    #[test]
+    fn chapters_dangling_symlink_is_hard_error() {
+        let dir = tmp_project("chapters-dangling");
+        write_manifest(&dir, Vec::new()); // 走目录扫描
+        let chapters = dir.join(CHAPTERS_DIR);
+        #[cfg(windows)]
+        {
+            if !create_link(&chapters, &dir.join("nonexistent-target"), &["/D"]) {
+                eprintln!("project: 跳过 chapters 悬空 symlink 测试（mklink /D 未成功）");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::symlink;
+            let _ = symlink(dir.join("nonexistent-target"), &chapters);
+        }
+        let err = build_request(&dir, true);
+        assert!(err.is_err(), "chapters 悬空 symlink 应硬 Err: {:?}", err);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

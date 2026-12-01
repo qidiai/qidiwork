@@ -35,6 +35,7 @@ pub mod template;
 pub mod verify;
 pub mod fill;
 pub mod paths;
+pub mod path_guard;
 pub mod markdown;
 pub mod project;
 pub mod import_docx;

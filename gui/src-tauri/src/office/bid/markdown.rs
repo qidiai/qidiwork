@@ -40,6 +40,7 @@ use std::path::{Path, PathBuf};
 use super::model::{
     Block, CaptionMode, Chapter, FigureBlock, FigureItem, FigureLayout, GanttBlock, GanttTask,
 };
+use super::path_guard::{resolve_project_file, FileKind};
 use super::{BidError, BidResult};
 
 /// 解析 Markdown → (文档标题, 章节)；图片路径按 base_dir 解析成绝对路径并校验存在。
@@ -367,26 +368,37 @@ impl<'a> MdParser<'a> {
     /// 缺图（§7.4）：`strict_images` → `Err`；否则**跳过该图**（不生成 drawing）并记 warning，
     /// 其图注留成普通段落。分组只在「连续存在」的图片之间进行，避免缺图把三栏拆错。
     fn push_image_run(&mut self, run: &[ImageSpec]) -> BidResult<()> {
+        // 每张图片最多 resolve 一次：预解析成 Vec<Option<canonical path>>，
+        // 再按「连续存在」分组，避免长图片串 O(n²) 重复 resolve。
+        // 不安全路径（.. /绝对/UNC 等）在 resolve 阶段即硬 Err。
+        let mut resolved: Vec<Option<PathBuf>> = Vec::with_capacity(run.len());
+        for spec in run {
+            resolved.push(resolve_project_file(self.base_dir, &spec.path, FileKind::Image)?);
+        }
         let mut idx = 0;
-        while idx < run.len() {
-            if !image_exists(self.base_dir, &run[idx].path) {
+        while idx < resolved.len() {
+            // 安全缺图 → drop_image
+            if resolved[idx].is_none() {
                 self.drop_image(&run[idx])?;
                 idx += 1;
                 continue;
             }
-            let usable = run[idx..]
-                .iter()
-                .take_while(|spec| image_exists(self.base_dir, &spec.path))
-                .count();
+            // 连续存在的图片数
+            let mut usable = 0;
+            while idx + usable < resolved.len() && resolved[idx + usable].is_some() {
+                usable += 1;
+            }
             if usable >= 3 {
                 let mut items = Vec::with_capacity(3);
-                for spec in &run[idx..idx + 3] {
-                    items.push(FigureItem {
-                        path: resolve_image(self.base_dir, &spec.path)?,
-                        caption: caption_of(&spec.caption),
-                        // 逐图标记：`{ai}` 只标本张，不串到同组其它图
-                        ai: spec.ai,
-                    });
+                for (spec, canon_opt) in run[idx..idx + 3].iter().zip(resolved[idx..idx + 3].iter()) {
+                    if let Some(canon) = canon_opt {
+                        items.push(FigureItem {
+                            path: canon.to_string_lossy().into_owned(),
+                            caption: caption_of(&spec.caption),
+                            // 逐图标记：`{ai}` 只标本张，不串到同组其它图
+                            ai: spec.ai,
+                        });
+                    }
                 }
                 self.push_block(Block::Figure(FigureBlock {
                     layout: FigureLayout::ThreeUp,
@@ -405,10 +417,13 @@ impl<'a> MdParser<'a> {
                 } else {
                     FigureLayout::Single
                 };
-                let item = FigureItem {
-                    path: resolve_image(self.base_dir, &spec.path)?,
-                    caption: caption_of(&spec.caption),
-                    ai: spec.ai,
+                let item = match resolved[idx].as_ref() {
+                    Some(canon) => FigureItem {
+                        path: canon.to_string_lossy().into_owned(),
+                        caption: caption_of(&spec.caption),
+                        ai: spec.ai,
+                    },
+                    None => continue, // 已确认存在，不会发生
                 };
                 self.push_block(Block::Figure(FigureBlock {
                     layout,
@@ -553,7 +568,7 @@ fn parse_image_line(line: &str) -> BidResult<Option<ImageSpec>> {
         return Ok(None); // 行尾另有内容 → 不是整行图片，按普通段落
     };
     if path.is_empty() {
-        return Ok(None);
+        return Err(BidError::new("图片路径为空: ![图注]()"));
     }
     Ok(Some(ImageSpec {
         caption: caption.trim().to_string(),
@@ -615,30 +630,6 @@ fn is_sep_cell(cell: &str) -> bool {
     let t = t.strip_prefix(':').unwrap_or(t);
     let t = t.strip_suffix(':').unwrap_or(t);
     t.chars().count() >= 3 && t.chars().all(|c| c == '-')
-}
-
-/// 图片路径：相对 → `base_dir` 拼接；必须存在。
-fn resolve_image(base_dir: &Path, raw: &str) -> BidResult<String> {
-    let abs = image_path(base_dir, raw);
-    if !abs.is_file() {
-        return Err(BidError::new(format!("图片不存在: {raw}")));
-    }
-    Ok(abs.to_string_lossy().into_owned())
-}
-
-/// 图片绝对路径（不校验存在性；`is_absolute` 原样采信）。
-fn image_path(base_dir: &Path, raw: &str) -> PathBuf {
-    let path = Path::new(raw);
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        base_dir.join(path)
-    }
-}
-
-/// 图片是否存在（缺图降级预检，不含 `Err`）。
-fn image_exists(base_dir: &Path, raw: &str) -> bool {
-    image_path(base_dir, raw).is_file()
 }
 
 fn caption_of(caption: &str) -> Option<String> {
@@ -1371,6 +1362,67 @@ mod tests {
             plain(&chapter),
             vec!["缺失的图".to_string()],
             "缺图的图注应保留为普通段落"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T4c：非 strict 模式下，不安全图片路径（`..`）仍硬错误（不降级为缺图）。
+    #[test]
+    fn non_strict_unsafe_image_is_hard_error() {
+        let dir = tmp_dir("unsafe-img");
+        let src = "# 工程概况\n\n![图](../escape.png)\n";
+        let err = parse_chapter_markdown(&src, &dir, false, "01", false).unwrap_err();
+        assert!(
+            err.to_string().contains("图片路径非法"),
+            "不安全路径应硬错误: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T4c：空图片路径 `![图注]()` → 硬错误。
+    #[test]
+    fn empty_image_path_is_hard_error() {
+        let dir = tmp_dir("empty-img");
+        let src = "# 工程概况\n\n![图]()\n";
+        let err = parse_chapter_markdown(&src, &dir, false, "01", false).unwrap_err();
+        assert!(
+            err.to_string().contains("图片路径为空"),
+            "空图片路径应硬错误: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R1-1：纯空白图片路径 `![图](   )` → 硬错误（不降级为安全缺图）。
+    #[test]
+    fn whitespace_image_path_is_hard_error() {
+        let dir = tmp_dir("ws-img");
+        let src = "# 工程概况\n\n![图](   )\n";
+        let err = parse_chapter_markdown(&src, &dir, false, "01", false).unwrap_err();
+        assert!(
+            err.to_string().contains("图片路径"),
+            "纯空白图片路径应硬错误: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T4c：缺图打断三栏分组（连续 3 行图片中间缺一张 → 不得合成 ThreeUp）。
+    #[test]
+    fn missing_image_breaks_three_up() {
+        let dir = tmp_dir("break3");
+        let src = format!(
+            "# 工程概况\n\n![一]({IMAGE})\n![二](nope.png)\n![三]({IMAGE})\n"
+        );
+        let (chapter, warnings) = parse_chapter_markdown(&src, &dir, false, "01", false).unwrap();
+        assert_eq!(warnings, vec!["缺图: nope.png".to_string()]);
+        let figs = figures(&chapter);
+        assert!(
+            figs.iter().all(|f| f.layout != FigureLayout::ThreeUp),
+            "缺图不得合成三栏: {figs:?}"
+        );
+        assert_eq!(figs.len(), 2, "img1/img3 各成 Single: {figs:?}");
+        assert!(
+            plain(&chapter).contains(&"二".to_string()),
+            "缺图的图注应留成段落"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

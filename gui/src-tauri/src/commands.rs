@@ -154,8 +154,24 @@ async fn ensure_bridge(
         *guard = None;
     }
 
-    let bridge = AcpBridge::attach(Arc::clone(agent) as Arc<dyn AgentTransport>)
-        .map_err(|e| e.to_string())?;
+    // T5a:创建桥时读取用户配置的任务运行预算(提醒阈值,秒)。
+    // 读取失败/非法值由 settings::read_settings 回退到默认 1800 秒。
+    let budget_secs = app
+        .path()
+        .home_dir()
+        .ok()
+        .and_then(|home| {
+            settings::read_settings(&settings::config_path(&home))
+                .ok()
+                .map(|s| s.prompt_timeout_secs)
+        })
+        .unwrap_or(settings::DEFAULT_PROMPT_TIMEOUT_SECS);
+
+    let bridge = AcpBridge::attach_with_timeout(
+        Arc::clone(agent) as Arc<dyn AgentTransport>,
+        std::time::Duration::from_secs(budget_secs),
+    )
+    .map_err(|e| e.to_string())?;
 
     // 桥事件 → Tauri 事件(前端唯一入口);发射前校验代际,
     // 旧桥晚到事件(断连收尾等)在替换后不再透传。
@@ -752,6 +768,28 @@ pub async fn settings_create_model(
 pub async fn settings_set_permission_level(app: AppHandle, level: String) -> Result<(), String> {
     let home = app.path().home_dir().ok().ok_or("无法解析主目录")?;
     settings::set_permission_level(&settings::config_path(&home), &level)
+}
+
+/// 设置任务运行预算(提醒阈值,秒;T5a)。只接受枚举秒数
+/// (1800/3600/7200/14400/28800);保存成功则更新当前桥的原子预算,
+/// 仅影响**之后启动**的回合(正在跑的回合沿用创建时快照)。
+#[tauri::command]
+pub async fn settings_set_prompt_timeout(
+    app: AppHandle,
+    bridge: State<'_, BridgeState>,
+    secs: u64,
+) -> Result<(), String> {
+    let home = app.path().home_dir().ok().ok_or("无法解析主目录")?;
+    settings::set_prompt_timeout_secs(&settings::config_path(&home), secs)?;
+    // 保存成功后更新当前桥的原子预算(若桥存在)。仅影响下次 prompt。
+    // 用 await 拿锁(不用 try_lock):锁被占用时不得静默跳过桥更新就返回 Ok。
+    // 锁内只做 set_prompt_timeout_secs,不跨 await 持锁。
+    let guard = bridge.inner.lock().await;
+    if let Some(b) = guard.as_ref() {
+        b.set_prompt_timeout_secs(secs);
+    }
+    drop(guard);
+    Ok(())
 }
 
 /// 历史会话清单(侧栏「历史会话」)。

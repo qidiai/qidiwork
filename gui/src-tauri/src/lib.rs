@@ -70,6 +70,7 @@ pub fn run() -> i32 {
             commands::settings_set_default_model,
             commands::settings_create_model,
             commands::settings_set_permission_level,
+            commands::settings_set_prompt_timeout,
             commands::sessions_history,
             commands::session_set_title,
             commands::session_resume,

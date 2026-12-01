@@ -101,6 +101,8 @@ interface AcpEvent {
   error?: string;
   /** turn_usage 事件:session/prompt 应答 _meta 原样透传(桥层) */
   meta?: unknown;
+  /** prompt_budget_exceeded 事件:任务运行预算到期(仅提醒,不终止) */
+  budget_secs?: number;
   /** usage_update 事件:回合中运行态用量快照(桥层转发,覆盖式不累加) */
   input_tokens?: number;
   output_tokens?: number;
@@ -801,6 +803,21 @@ async function onAcpEvent(ev: AcpEvent) {
         notify("QIDI 办公工作台", "任务已完成,点击窗口查看结果。");
       }
       drain(bucket);
+      break;
+    }
+    case "prompt_budget_exceeded": {
+      // T5a:任务运行预算到期——仅提醒,不终止;回合继续在后台跑。
+      // 写入所属会话可见 system 提醒,保持 busy,不改变回合完成逻辑。
+      const bucket = bucketOf(ev.session_id);
+      if (!bucket) break;
+      const mins = Math.round((ev.budget_secs ?? 0) / 60);
+      pushBucketSystem(
+        bucket,
+        `任务有效运行时间已超过 ${mins} 分钟预算,仍在后台继续执行。可点停止取消。`,
+      );
+      if (!isWindowFocused()) {
+        notify("QIDI 办公工作台", `任务已超 ${mins} 分钟预算,仍在后台执行。`);
+      }
       break;
     }
     case "disconnected":

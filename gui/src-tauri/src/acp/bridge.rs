@@ -12,8 +12,13 @@
 //! - 路由循环内不 await 写队列(防御性拒绝走 best-effort 后台任务);
 //! - 权限请求无限等待显式应答或生命周期清理;等待期间暂停对应会话的
 //!   prompt 运行预算,不自动允许、拒绝或取消;
-//! - 注意 `PROMPT_TIMEOUT` 超时 ≠ 取消:超时只发 TurnCompleted 错误事件,
-//!   agent 侧仍在跑,真正中断需配合 `session/cancel`(M4 编排)。
+//! - 注意任务运行预算(T5a)≠ 取消:预算到期只发一次
+//!   [`BridgeEvent::PromptBudgetExceeded`] 提醒,绝不终止任务、不再产生
+//!   `timeout/disconnected`;agent 侧仍在跑,真正中断需配合
+//!   `session/cancel`(M4 编排)。
+//! - 断连契约(T5a):唯一断连错误字符串为 `error: disconnected`,由
+//!   `Ok(Err((-1, _)))`(on_exit/agent 已断开)与 oneshot 通道关闭映射而来;
+//!   其他 RPC 错误保持 `error: {code} {message}`。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -31,6 +36,7 @@ use crate::transport::{AgentTransport, ExitInfo, TransportError};
 
 /// 单个 RPC 的默认超时。session/prompt 的回合可能跑很久,单独放宽。
 const RPC_TIMEOUT: Duration = Duration::from_secs(60);
+/// 任务运行预算默认值(30 分钟;T5a:仅为**提醒阈值**,不再终止任务)。
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// 展示流(桥 → 前端转发任务)的 broadcast 容量。256 在长回合密集
 /// session/update 下易被追平 → Lagged 丢帧,最坏丢 TurnCompleted 使
@@ -84,6 +90,13 @@ pub enum BridgeEvent {
     TurnCompleted {
         session_id: String,
         stop_reason: String,
+    },
+    /// 任务运行预算到期提醒(T5a):**不终止任务**,仅提醒一次;
+    /// 桥继续等待真实 `session/prompt` 应答,回合最终以 `TurnCompleted` 收尾。
+    /// `budget_secs` 为本回合启动时采用的预算(秒)。
+    PromptBudgetExceeded {
+        session_id: String,
+        budget_secs: u64,
     },
     /// 回合用量(session/prompt 应答的 `_meta` 原样透传:usage 为全回合
     /// token/成本汇总,modelUsage 键为实际使用的模型 id)。仅成功应答
@@ -167,6 +180,10 @@ struct PromptBudget {
     remaining: Duration,
     running_since: Option<Instant>,
     changed: watch::Sender<()>,
+    /// 是否已发过预算到期提醒(T5a:确保只提醒一次)。
+    exceeded: bool,
+    /// 本回合启动时采用的预算(秒,原值快照;PromptBudgetExceeded 事件透传)。
+    budget_secs: u64,
 }
 
 impl PermissionLedger {
@@ -238,6 +255,9 @@ pub struct AcpBridge {
     sessions: Mutex<Vec<SessionRecord>>,
     /// 每会话最近一次模型状态(内核应答原样缓存;查询走 model_state)。
     model_states: Mutex<HashMap<String, serde_json::Value>>,
+    /// 任务运行预算(提醒阈值,秒)。T5a:原子读改写,`set_prompt_timeout_secs`
+    /// 只影响**之后启动**的回合(正在跑的回合沿用创建时快照)。
+    prompt_timeout_secs: AtomicU64,
 }
 
 /// 把办公任务绑定合入 params 的官方扩展通道 `_meta`(契约:`_meta.office_task`,
@@ -366,7 +386,19 @@ fn initialize_params() -> serde_json::Value {
 impl AcpBridge {
     /// 挂到传输层:取走行接收端(唯一消费者)并启动路由循环。
     /// 返回的桥同时是事件源(`subscribe`)。
+    ///
+    /// 使用默认任务运行预算(30 分钟)。测试与既有调用保持此语义;
+    /// 生产路径经 [`AcpBridge::attach_with_timeout`] 传入用户配置的预算。
     pub fn attach(transport: Arc<dyn AgentTransport>) -> Result<Arc<Self>, TransportError> {
+        Self::attach_with_timeout(transport, PROMPT_TIMEOUT)
+    }
+
+    /// 挂到传输层并指定任务运行预算(提醒阈值,秒)。
+    /// 见 [`AcpBridge::attach`];预算仅对**之后启动**的回合生效。
+    pub fn attach_with_timeout(
+        transport: Arc<dyn AgentTransport>,
+        prompt_timeout: Duration,
+    ) -> Result<Arc<Self>, TransportError> {
         let line_rx = transport.take_line_receiver()?;
         let (event_tx, _) = broadcast::channel(EVENT_CAPACITY);
         let bridge = Arc::new(Self {
@@ -378,6 +410,7 @@ impl AcpBridge {
             event_tx,
             sessions: Mutex::new(Vec::new()),
             model_states: Mutex::new(HashMap::new()),
+            prompt_timeout_secs: AtomicU64::new(prompt_timeout.as_secs()),
         });
 
         let router = Arc::clone(&bridge);
@@ -400,6 +433,17 @@ impl AcpBridge {
         });
 
         Ok(bridge)
+    }
+
+    /// 当前任务运行预算(秒)。原子读,供调试/测试。
+    pub fn prompt_timeout_secs(&self) -> u64 {
+        self.prompt_timeout_secs.load(Ordering::Relaxed)
+    }
+
+    /// 更新任务运行预算(秒)。只影响**之后启动**的回合;
+    /// 正在运行的回合沿用创建时快照(见 [`AcpBridge::prompt`])。
+    pub fn set_prompt_timeout_secs(&self, secs: u64) {
+        self.prompt_timeout_secs.store(secs, Ordering::Relaxed);
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<BridgeEvent> {
@@ -765,6 +809,11 @@ impl AcpBridge {
 
     /// 每次唤醒先标记通知版本,再在同一账本锁内检查最新预算。
     /// sleep 只是唤醒来源,旧 deadline 或被合并的 watch 通知都不能决定超时。
+    ///
+    /// T5a 语义:预算到期**不终止任务**,只发一次 [`BridgeEvent::PromptBudgetExceeded`]
+    /// 提醒(经 `exceeded` 标记确保单次),随后继续等待真实 `session/prompt` 应答;
+    /// 回合不再因预算到期而超时。返回 `Err(())` 仅当预算账目被生命周期清理
+    /// (forget/断连)摘除——此时通道也已关闭,上游按断连契约映射。
     async fn wait_prompt(
         &self,
         id: u64,
@@ -773,25 +822,48 @@ impl AcpBridge {
     ) -> Result<Result<serde_json::Value, (i64, String)>, ()> {
         loop {
             changed.borrow_and_update();
-            let deadline = {
+            let (emit_exceeded, deadline) = {
                 let mut ledger = self.permission_ledger.lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let Some(budget) = ledger.prompts.get(&id) else {
+                let Some(budget) = ledger.prompts.get_mut(&id) else {
                     return rx.try_recv().map_err(|_| ());
                 };
                 match budget.running_since {
                     Some(start) => {
                         let deadline = start + budget.remaining;
                         if Instant::now() >= deadline {
-                            // 到期判定与摘账本同锁,审批不可能插入这两步之间。
-                            ledger.prompts.remove(&id);
-                            return Err(());
+                            if budget.exceeded {
+                                // 已提醒过:不再设 deadline,永不因预算超时;
+                                // 只等真实应答或生命周期清理。
+                                (None, None)
+                            } else {
+                                // 首次到期:标记,出锁后发一次提醒,继续等应答。
+                                budget.exceeded = true;
+                                (
+                                    Some((budget.session_id.clone(), budget.budget_secs)),
+                                    None,
+                                )
+                            }
+                        } else {
+                            (None, Some(deadline))
                         }
-                        Some(deadline)
                     }
-                    None => None,
+                    None => (None, None),
                 }
             };
+            if let Some((session_id, budget_secs)) = emit_exceeded {
+                // 出锁后发提醒(known 检查 + 事件流),不阻塞路由。
+                let _ = self.send_event_if_known(
+                    &session_id,
+                    BridgeEvent::PromptBudgetExceeded {
+                        session_id: session_id.clone(),
+                        budget_secs,
+                    },
+                );
+                tracing::info!(%session_id, budget_secs, "任务运行预算已到期,仅提醒不终止");
+                // 继续循环:此时 exceeded=true,不再设 deadline → 等应答。
+                continue;
+            }
             tokio::select! {
                 biased;
                 result = &mut rx => return result.map_err(|_| ()),
@@ -1041,8 +1113,10 @@ impl AcpBridge {
 
     /// 发起回合:立即返回,回合完成经 [`BridgeEvent::TurnCompleted`] 通知
     /// (GUI 调用不应阻塞数分钟)。`self: &Arc<Self>` 以便等待任务克隆桥。
-    /// 仅累计非审批运行时间;30 分钟预算耗尽 ≠ 取消,只发错误事件,
-    /// agent 仍在跑,真正中断需 `cancel`(M4 编排)。
+    /// 仅累计非审批运行时间;任务运行预算(T5a)耗尽 ≠ 取消,只发一次
+    /// [`BridgeEvent::PromptBudgetExceeded`] 提醒,agent 仍在跑,真正中断需
+    /// `cancel`(M4 编排)。预算取创建时快照,`set_prompt_timeout_secs` 的
+    /// 修改只影响之后启动的回合。
     pub fn prompt(
         self: &Arc<Self>,
         session_id: &str,
@@ -1081,11 +1155,15 @@ impl AcpBridge {
                 } else {
                     Some(Instant::now())
                 };
+                // 预算快照:只对本回合生效(原子预算的后续修改不影响已在跑的回合)。
+                let budget_secs = self.prompt_timeout_secs.load(Ordering::Relaxed);
                 ledger.prompts.insert(id, PromptBudget {
                     session_id: session_id.to_string(),
-                    remaining: PROMPT_TIMEOUT,
+                    remaining: Duration::from_secs(budget_secs),
                     running_since,
                     changed,
+                    exceeded: false,
+                    budget_secs,
                 });
             }
             let msg = jsonrpc::request(id, "session/prompt", params);
@@ -1145,22 +1223,38 @@ impl AcpBridge {
                     );
                 }
                 Ok(Err((code, message))) => {
-                    tracing::error!(%session, code, %message, "session/prompt 失败");
-                    this.send_event_if_known(
-                        &session,
-                        BridgeEvent::TurnCompleted {
-                            session_id: session.clone(),
-                            stop_reason: format!("error: {code} {message}"),
-                        },
-                    );
+                    // 断连契约(T5a):`(-1, _)`(on_exit/agent 已断开)映射为
+                    // `error: disconnected`;其余 RPC 错误保持 `error: {code} {message}`。
+                    if code == -1 {
+                        tracing::warn!(%session, "session/prompt 应答指示 agent 断开");
+                        this.send_event_if_known(
+                            &session,
+                            BridgeEvent::TurnCompleted {
+                                session_id: session.clone(),
+                                stop_reason: "error: disconnected".into(),
+                            },
+                        );
+                    } else {
+                        tracing::error!(%session, code, %message, "session/prompt 失败");
+                        this.send_event_if_known(
+                            &session,
+                            BridgeEvent::TurnCompleted {
+                                session_id: session.clone(),
+                                stop_reason: format!("error: {code} {message}"),
+                            },
+                        );
+                    }
                 }
                 Err(()) => {
-                    tracing::error!(%session, "session/prompt 超时或断开");
+                    // 预算账目被生命周期清理(forget/断连)摘除 → oneshot 通道
+                    // 关闭,按断连契约映射为 `error: disconnected`(T5a:预算到期
+                    // 不再产生 Err,此分支仅剩真实断连/删除场景)。
+                    tracing::warn!(%session, "session/prompt 应答通道关闭(agent 断开)");
                     this.send_event_if_known(
                         &session,
                         BridgeEvent::TurnCompleted {
                             session_id: session.clone(),
-                            stop_reason: "error: timeout/disconnected".into(),
+                            stop_reason: "error: disconnected".into(),
                         },
                     );
                 }
@@ -1978,6 +2072,7 @@ mod tests {
                 event_tx: broadcast::channel(EVENT_CAPACITY).0,
                 sessions: Mutex::new(Vec::new()),
                 model_states: Mutex::new(HashMap::new()),
+                prompt_timeout_secs: AtomicU64::new(PROMPT_TIMEOUT.as_secs()),
             });
             drop(line_rx);
             bridge
@@ -2002,6 +2097,8 @@ mod tests {
                     remaining,
                     running_since,
                     changed: tx.clone(),
+                    exceeded: false,
+                    budget_secs: remaining.as_secs(),
                 });
             tx
         }
@@ -2075,6 +2172,8 @@ mod tests {
                 remaining: Duration::from_millis(500),
                 running_since: None,
                 changed: watch::channel(()).0,
+                exceeded: false,
+                budget_secs: 1800,
             });
             assert!(
                 ledger.resume("s1", Instant::now()).is_empty(),
@@ -2129,10 +2228,13 @@ mod tests {
                 .resume("s1", Instant::now());
             wake_prompts(notifications);
             let finished = tokio::time::timeout(timeout, &mut task).await;
+            // T5a:预算到期只发一次提醒,不终止任务;wait_prompt 继续等待应答,
+            // 不会因剩余 80ms 预算超时报 Err(())。任务应仍挂起(等待真实应答)。
             assert!(
-                matches!(finished, Ok(Ok(Err(())))),
-                "恢复后应按剩余 80ms 预算超时报 Err"
+                matches!(finished, Err(_)),
+                "预算到期后 wait_prompt 必须继续等待应答,不得超时返回 Err"
             );
+            task.abort();
             drop((tx, changed_tx));
         }
     }

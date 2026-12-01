@@ -41,6 +41,18 @@ pub struct ModelOption {
     pub has_api_key: bool,
 }
 
+/// 任务运行预算(提醒阈值)的合法取值(秒)。30/60/120/240/480 分钟。
+/// 预算到期**不终止任务**,仅发一次 `PromptBudgetExceeded` 提醒。
+pub const PROMPT_TIMEOUT_ENUM: [u64; 5] = [1800, 3600, 7200, 14400, 28800];
+
+/// 任务运行预算默认值(30 分钟)。缺失/非法/越界一律回退到此。
+pub const DEFAULT_PROMPT_TIMEOUT_SECS: u64 = 1800;
+
+/// 校验秒数是否在合法枚举内(仅接受 1800/3600/7200/14400/28800)。
+pub fn is_valid_prompt_timeout(secs: u64) -> bool {
+    PROMPT_TIMEOUT_ENUM.contains(&secs)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SettingsInfo {
     /// 当前 `[models].default`(可能指向内置模型,不在 models 列表中)。
@@ -50,6 +62,9 @@ pub struct SettingsInfo {
     pub permission_mode: Option<String>,
     /// `[permission].allow` 是否恰为智能自动只读规则组(见 [`SMART_AUTO_RULES`])。
     pub smart_auto_rules_active: bool,
+    /// `[ui].prompt_timeout_secs`:任务运行预算(提醒阈值,秒)。
+    /// 缺失、非整数、负数、0、越界或 `[ui]` 非标准表 → 回退 [`DEFAULT_PROMPT_TIMEOUT_SECS`]。
+    pub prompt_timeout_secs: u64,
 }
 
 /// 读取设置。文件不存在 → 空列表;解析失败 → Err(拒绝猜测)。
@@ -62,6 +77,7 @@ pub fn read_settings(path: &Path) -> Result<SettingsInfo, String> {
                 models: Vec::new(),
                 permission_mode: None,
                 smart_auto_rules_active: false,
+                prompt_timeout_secs: DEFAULT_PROMPT_TIMEOUT_SECS,
             });
         }
         Err(e) => return Err(format!("读取 {} 失败: {e}", path.display())),
@@ -103,12 +119,27 @@ pub fn read_settings(path: &Path) -> Result<SettingsInfo, String> {
         .and_then(|i| i.as_str())
         .map(str::to_string);
     let smart_auto_rules_active = read_smart_rules_active(&doc);
+    let prompt_timeout_secs = read_prompt_timeout(&doc);
     Ok(SettingsInfo {
         default_model,
         models,
         permission_mode,
         smart_auto_rules_active,
+        prompt_timeout_secs,
     })
+}
+
+/// 读取 `[ui].prompt_timeout_secs`,严格校验枚举(1800/3600/7200/14400/28800)。
+/// 缺失、非整数、负数、0、越界或 `[ui]` 非标准表 → 回退 [`DEFAULT_PROMPT_TIMEOUT_SECS`]。
+fn read_prompt_timeout(doc: &toml_edit::DocumentMut) -> u64 {
+    doc.get("ui")
+        .and_then(|i| i.as_table())
+        .and_then(|ui| ui.get("prompt_timeout_secs"))
+        .and_then(|i| i.as_integer())
+        .filter(|v| *v >= 0)
+        .map(|v| v as u64)
+        .filter(|v| is_valid_prompt_timeout(*v))
+        .unwrap_or(DEFAULT_PROMPT_TIMEOUT_SECS)
 }
 
 /// `[permission].allow` 是否恰为智能自动只读规则组(逐元素比对,顺序与
@@ -408,6 +439,36 @@ fn permission_mode_for_level(level: &str) -> Result<&'static str, String> {
         "trust" => Ok("always-approve"),
         other => Err(format!("未知授权档位: {other}")),
     }
+}
+
+/// 设置任务运行预算(提醒阈值,秒)。只接受枚举秒数(1800/3600/7200/14400/28800);
+/// 非法秒数在读取/落盘前直接 Err,文件原样不动。
+/// 写入走 [`locked_read_modify_write`](T4b 锁 + 唯一临时文件 + 原子替换);
+/// `[ui]` 已存在但不是标准表 → 拒绝并保持原文件。
+/// 仅对**之后启动的回合**生效(bridge 侧原子预算在保存后更新)。
+pub fn set_prompt_timeout_secs(path: &Path, secs: u64) -> Result<(), String> {
+    if !is_valid_prompt_timeout(secs) {
+        return Err(format!(
+            "非法任务运行预算: {secs} 秒;仅允许 {:?}",
+            PROMPT_TIMEOUT_ENUM
+        ));
+    }
+    locked_read_modify_write(path, |content| {
+        let mut doc: toml_edit::DocumentMut = content
+            .parse()
+            .map_err(|e| format!("{} 不是有效 TOML,拒绝覆盖: {e}", path.display()))?;
+
+        let ui = doc
+            .entry("ui")
+            .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()));
+        // 只接受标准表(`[ui]`);inline table(`ui = { ... }`)虽是"表状",
+        // 但改写它会破坏用户原有写法,一律拒绝。
+        let Some(ui) = ui.as_table_mut() else {
+            return Err("[ui] 已存在但不是标准表,拒绝覆盖;请手工修复该段".to_string());
+        };
+        ui.insert("prompt_timeout_secs", toml_edit::value(secs as i64));
+        Ok(doc.to_string())
+    })
 }
 
 /// TOML 表名安全校验:仅允许 `[A-Za-z0-9_-]`,拒绝点号/引号/空白等
@@ -827,6 +888,143 @@ mod tests {
         let s = read_settings(&p).unwrap();
         assert_eq!(s.default_model.as_deref(), Some("b2"));
         assert_eq!(s.models.len(), 2);
+        std::fs::remove_file(&p).ok();
+    }
+
+    /// T5a:枚举校验——合法值写读回环,非法值在落盘前拒绝且文件原样。
+    #[test]
+    fn prompt_timeout_enum_validation() {
+        assert!(is_valid_prompt_timeout(1800));
+        assert!(is_valid_prompt_timeout(3600));
+        assert!(is_valid_prompt_timeout(7200));
+        assert!(is_valid_prompt_timeout(14400));
+        assert!(is_valid_prompt_timeout(28800));
+        assert!(!is_valid_prompt_timeout(0));
+        assert!(!is_valid_prompt_timeout(1));
+        assert!(!is_valid_prompt_timeout(1799));
+        assert!(!is_valid_prompt_timeout(1801));
+        assert!(!is_valid_prompt_timeout(5400));
+        assert!(!is_valid_prompt_timeout(28900));
+    }
+
+    /// T5a:set_prompt_timeout_secs 写读回环,其他段/注释原样保留。
+    #[test]
+    fn set_prompt_timeout_roundtrip_preserves_others() {
+        let p = tmp_path("pt-roundtrip");
+        std::fs::write(
+            &p,
+            "# 顶部注释\n[models]\ndefault = \"m1\" # 旧默认\n\n[ui]\nposition = \"center\"\n",
+        )
+        .unwrap();
+        set_prompt_timeout_secs(&p, 3600).unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.starts_with("# 顶部注释"), "注释保留: {text}");
+        assert!(text.contains("default = \"m1\" # 旧默认"), "default 原样: {text}");
+        assert!(text.contains("position = \"center\""), "[ui] 其他键原样: {text}");
+        assert!(text.contains("prompt_timeout_secs = 3600"), "{text}");
+        assert_eq!(read_settings(&p).unwrap().prompt_timeout_secs, 3600);
+        assert_no_tmp_residue(&p);
+        std::fs::remove_file(&p).ok();
+    }
+
+    /// T5a:非法秒数拒绝且文件原样不动。
+    #[test]
+    fn set_prompt_timeout_rejects_invalid_and_leaves_file() {
+        let p = tmp_path("pt-reject");
+        let original = "[ui]\nposition = \"c\"\n";
+        std::fs::write(&p, original).unwrap();
+        let err = set_prompt_timeout_secs(&p, 5400).unwrap_err();
+        assert!(err.contains("非法"), "{err}");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), original);
+        std::fs::remove_file(&p).ok();
+    }
+
+    /// T5a:读取默认值——缺失/非整数/负数/0/越界/[ui] 非表 → 1800。
+    #[test]
+    fn read_prompt_timeout_defaults_on_invalid() {
+        // 缺失
+        let p = tmp_path("pt-missing");
+        std::fs::write(&p, "[ui]\nposition = \"c\"\n").unwrap();
+        assert_eq!(read_settings(&p).unwrap().prompt_timeout_secs, 1800);
+        std::fs::remove_file(&p).ok();
+
+        // 非整数(字符串)
+        let p = tmp_path("pt-str");
+        std::fs::write(&p, "[ui]\nprompt_timeout_secs = \"3600\"\n").unwrap();
+        assert_eq!(read_settings(&p).unwrap().prompt_timeout_secs, 1800);
+        std::fs::remove_file(&p).ok();
+
+        // 负数
+        let p = tmp_path("pt-neg");
+        std::fs::write(&p, "[ui]\nprompt_timeout_secs = -1\n").unwrap();
+        assert_eq!(read_settings(&p).unwrap().prompt_timeout_secs, 1800);
+        std::fs::remove_file(&p).ok();
+
+        // 0
+        let p = tmp_path("pt-zero");
+        std::fs::write(&p, "[ui]\nprompt_timeout_secs = 0\n").unwrap();
+        assert_eq!(read_settings(&p).unwrap().prompt_timeout_secs, 1800);
+        std::fs::remove_file(&p).ok();
+
+        // 越界(不在枚举内)
+        let p = tmp_path("pt-out");
+        std::fs::write(&p, "[ui]\nprompt_timeout_secs = 1801\n").unwrap();
+        assert_eq!(read_settings(&p).unwrap().prompt_timeout_secs, 1800);
+        std::fs::remove_file(&p).ok();
+
+        // [ui] 非标准表
+        let p = tmp_path("pt-uintable");
+        std::fs::write(&p, "ui = 3\n").unwrap();
+        assert_eq!(read_settings(&p).unwrap().prompt_timeout_secs, 1800);
+        std::fs::remove_file(&p).ok();
+
+        // 文件不存在
+        let p = tmp_path("pt-nofile");
+        assert_eq!(read_settings(&p).unwrap().prompt_timeout_secs, 1800);
+    }
+
+    /// T5a:合法枚举值读回。
+    #[test]
+    fn read_prompt_timeout_accepts_enum() {
+        for secs in [1800, 3600, 7200, 14400, 28800] {
+            let p = tmp_path("pt-enum");
+            std::fs::write(&p, format!("[ui]\nprompt_timeout_secs = {secs}\n")).unwrap();
+            assert_eq!(read_settings(&p).unwrap().prompt_timeout_secs, secs);
+            std::fs::remove_file(&p).ok();
+        }
+    }
+
+    /// T5a:[ui] 已存在但不是标准表 → 拒绝覆盖,文件原样。
+    #[test]
+    fn set_prompt_timeout_rejects_non_table_ui() {
+        let p = tmp_path("pt-uintable-write");
+        let original = "ui = 3\n";
+        std::fs::write(&p, original).unwrap();
+        let err = set_prompt_timeout_secs(&p, 3600).unwrap_err();
+        assert!(err.contains("[ui]"), "{err}");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), original);
+        std::fs::remove_file(&p).ok();
+    }
+
+    /// T5a-R1:inline table(`ui = { ... }`)不是标准表 → 拒绝覆盖,文件原样。
+    #[test]
+    fn set_prompt_timeout_rejects_inline_table_ui() {
+        let p = tmp_path("pt-inline-table");
+        let original = "ui = { position = \"c\" }\n";
+        std::fs::write(&p, original).unwrap();
+        let err = set_prompt_timeout_secs(&p, 3600).unwrap_err();
+        assert!(err.contains("[ui]"), "{err}");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), original);
+        assert_no_tmp_residue(&p);
+        std::fs::remove_file(&p).ok();
+    }
+
+    /// T5a-R1:读取 inline table 时 `prompt_timeout_secs` 回退 1800。
+    #[test]
+    fn read_prompt_timeout_falls_back_on_inline_table() {
+        let p = tmp_path("pt-inline-read");
+        std::fs::write(&p, "ui = { position = \"c\" }\n").unwrap();
+        assert_eq!(read_settings(&p).unwrap().prompt_timeout_secs, 1800);
         std::fs::remove_file(&p).ok();
     }
 }

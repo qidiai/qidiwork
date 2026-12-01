@@ -32,7 +32,7 @@ const {
 } = useAuth();
 const loading = ref(true);
 const loadError = ref("");
-const info = ref<SettingsInfo | null>(null);
+const info = ref<SettingsInfoEx | null>(null);
 const selectedId = ref("");
 const apiKey = ref("");
 const saving = ref(false);
@@ -44,6 +44,7 @@ type PermLevel = "ask" | "smart" | "trust";
 type SettingsInfoEx = SettingsInfo & {
   permission_mode?: string | null;
   smart_auto_rules_active?: boolean;
+  prompt_timeout_secs?: number;
 };
 const permLevels: { level: PermLevel; label: string; desc: string }[] = [
   { level: "ask", label: "谨慎询问", desc: "每敏感操作都弹窗确认，最安全" },
@@ -52,6 +53,48 @@ const permLevels: { level: PermLevel; label: string; desc: string }[] = [
 ];
 const permLevel = ref<PermLevel>("ask");
 const permSaving = ref(false);
+
+// 任务运行预算(T5a):仅提醒,不终止;对之后启动的任务生效。
+// 选项 = settings.rs::PROMPT_TIMEOUT_ENUM 的分钟数(30/60/120/240/480)。
+const budgetOptions = [
+  { mins: 30, secs: 1800 },
+  { mins: 60, secs: 3600 },
+  { mins: 120, secs: 7200 },
+  { mins: 240, secs: 14400 },
+  { mins: 480, secs: 28800 },
+];
+const budgetSecs = ref(1800);
+const budgetSaving = ref(false);
+
+// 回显:读取出的 prompt_timeout_secs(后端已回退默认 1800)。
+function syncBudget(): void {
+  const cur = info.value;
+  if (!cur) {
+    budgetSecs.value = 1800;
+    return;
+  }
+  const secs = Number(cur.prompt_timeout_secs ?? 1800);
+  budgetSecs.value = budgetOptions.some((o) => o.secs === secs) ? secs : 1800;
+}
+
+// 点击即保存:乐观更新,失败回滚并提示。保存后后端更新当前桥的原子预算,
+// 仅影响之后启动的回合。
+async function setBudgetSecs(secs: number): Promise<void> {
+  if (budgetSaving.value || secs === budgetSecs.value) return;
+  const prev = budgetSecs.value;
+  budgetSecs.value = secs;
+  budgetSaving.value = true;
+  try {
+    await invoke("settings_set_prompt_timeout", { secs });
+    const mins = Math.round(secs / 60);
+    pushSystem(`任务运行预算已设为 ${mins} 分钟(仅提醒,不终止),对之后启动的任务生效。`);
+  } catch (e) {
+    budgetSecs.value = prev;
+    pushSystem(`任务运行预算保存失败:${String(e)}`);
+  } finally {
+    budgetSaving.value = false;
+  }
+}
 
 function syncPermLevel(): void {
   const cur = info.value as SettingsInfoEx | null;
@@ -280,6 +323,7 @@ async function load(): Promise<void> {
   try {
     info.value = await readSettings();
     syncPermLevel();
+    syncBudget();
     selectedId.value = info.value.default_model ?? info.value.models[0]?.id ?? "";
     // 无任何模型定义:自动展开新建表单(首次运行引导)
     if (!info.value.models.length && !info.value.default_model) {
@@ -452,6 +496,24 @@ onMounted(() => {
             </span>
           </label>
           <p class="field-hint">新档位对之后启动的会话生效</p>
+        </div>
+
+        <!-- 任务运行预算(T5a):仅提醒,不终止;保存即生效(对之后任务) -->
+        <div class="perm-box">
+          <div class="create-title">任务运行预算</div>
+          <label v-for="o in budgetOptions" :key="o.secs" class="perm-row">
+            <input
+              type="radio"
+              name="prompt-budget"
+              :checked="budgetSecs === o.secs"
+              :disabled="budgetSaving"
+              @change="setBudgetSecs(o.secs)"
+            />
+            <span class="perm-texts">
+              <span class="perm-label">{{ o.mins }} 分钟</span>
+            </span>
+          </label>
+          <p class="field-hint">仅提醒,不终止;对之后启动的任务生效</p>
         </div>
 
         <!-- 新建模型表单(首次运行引导) -->

@@ -809,12 +809,12 @@ mod tests {
         std::fs::remove_dir_all(&dest).ok();
     }
 
-    /// 内置技能包回归:解压到 tempdir,12 个技能目录全部新增且各含 SKILL.md。
+    /// 内置技能包回归:解压到 tempdir,13 个技能目录全部新增且各含 SKILL.md。
     #[test]
-    fn bundled_skills_extract_twelve() {
+    fn bundled_skills_extract_all() {
         let dest = temp_dir("bundled");
         let added = extract_bundled_skills(&dest).unwrap();
-        assert_eq!(added.len(), 12, "内置包应安装 12 个技能目录,实际:{:?}", added);
+        assert_eq!(added.len(), 13, "内置包应安装 13 个技能目录,实际:{:?}", added);
         for name in &added {
             assert!(
                 dest.join(name).join("SKILL.md").is_file(),

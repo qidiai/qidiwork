@@ -181,7 +181,7 @@ async function doExport(): Promise<void> {
           </div>
           <p v-if="result.words != null" class="result-words">实测字数:{{ result.words.toLocaleString() }}</p>
           <p v-if="result.over_max_pages === true" class="result-warn">
-            ⚠ 超出页数红线 {{ maxPages.value.trim() }} 页(实测 {{ result.pages }} 页),请精简或调高红线
+            ⚠ 超出页数红线 {{ maxPages.trim() }} 页(实测 {{ result.pages }} 页),请精简或调高红线
           </p>
           <p v-if="result.pages == null" class="result-hint">
             本机未装 WPS 或测量失败,页数未实测(不影响导出结果)

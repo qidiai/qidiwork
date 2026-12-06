@@ -3058,7 +3058,7 @@ dependencies = [
 
 [[package]]
 name = "qidiwork-gui"
-version = "0.1.13"
+version = "0.1.14-test"
 dependencies = [
  "base64 0.22.1",
  "dunce",

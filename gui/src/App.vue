@@ -4,6 +4,7 @@ import MainTabs from "./components/MainTabs.vue";
 import ArtifactPanel from "./components/ArtifactPanel.vue";
 import StatusBar from "./components/StatusBar.vue";
 import BidExportModal from "./components/BidExportModal.vue";
+import BidHealthModal from "./components/BidHealthModal.vue";
 import PermissionDialog from "./components/PermissionDialog.vue";
 import OnboardingView from "./components/OnboardingView.vue";
 import { computed, onMounted, ref } from "vue";
@@ -29,6 +30,8 @@ const showOnboarding = ref(false);
 
 // 导出标书弹窗(P1-3):后端入口是 bid_export_md 命令(Markdown → docx)。
 const showBidExport = ref(false);
+// 标书体检(P1):评分响应 + 资料授权 + 结构问题，后端 bid_health_report。
+const showBidHealth = ref(false);
 
 // 连接内核(登记簿有会话时自动续接):免去每次手动「恢复会话」。
 // ChatView 的 onMounted 先于父组件执行,事件监听此时已绑定。
@@ -72,10 +75,22 @@ const gridColumns = computed(() => {
       <MainTabs />
       <ArtifactPanel v-show="!activePreview" />
     </div>
-    <button class="bid-export-fab" title="把 Markdown 标书导出为 docx" @click="showBidExport = true">
+    <button
+      class="bid-export-fab bid-health-fab"
+      title="检查评分响应、废标项和资料授权"
+      @click="showBidHealth = true; showBidExport = false"
+    >
+      🩺 标书体检
+    </button>
+    <button
+      class="bid-export-fab"
+      title="把 Markdown 标书导出为 docx"
+      @click="showBidExport = true; showBidHealth = false"
+    >
       📄 导出标书
     </button>
     <BidExportModal v-if="showBidExport" @close="showBidExport = false" />
+    <BidHealthModal v-if="showBidHealth" @close="showBidHealth = false" />
     <StatusBar />
     <PermissionDialog />
     <OnboardingView v-if="showOnboarding" @done="onOnboardingDone" />
@@ -115,5 +130,9 @@ const gridColumns = computed(() => {
 .bid-export-fab:hover {
   border-color: var(--accent);
   color: var(--accent);
+}
+
+.bid-health-fab {
+  bottom: 88px;
 }
 </style>

@@ -245,6 +245,70 @@ pub fn analyze(dir: &Path) -> BidResult<HealthReport> {
     })
 }
 
+/// 记录一次跨项目资料复用授权；写 `bid.authorizations.json`。
+///
+/// 这是用户明确确认授权后的落盘动作。未授权调用不应发生；调用方负责
+/// 在 UI/对话里取得用户确认。
+pub fn authorize_material(
+    dir: &Path,
+    material_id: &str,
+    authorized_by: &str,
+    scope: &str,
+    expires_at: Option<String>,
+) -> BidResult<()> {
+    if material_id.trim().is_empty() {
+        return Err(BidError::new("资料编号为空"));
+    }
+    if authorized_by.trim().is_empty() {
+        return Err(BidError::new("请填写授权人"));
+    }
+
+    let manifest = project::load_manifest(dir)?;
+    let materials_path = dir.join(MATERIALS_FILE);
+    let materials: MaterialsFile = if materials_path.exists() {
+        serde_json::from_str(&std::fs::read_to_string(&materials_path)?)
+            .map_err(|e| BidError::new(format!("解析 {MATERIALS_FILE} 失败: {e}")))?
+    } else {
+        MaterialsFile::default()
+    };
+    let material = materials
+        .items
+        .iter()
+        .find(|m| m.id == material_id)
+        .ok_or_else(|| BidError::new(format!("资料库中没有 {material_id}")))?;
+
+    let auth_path = dir.join(AUTHORIZATIONS_FILE);
+    let mut auths: Vec<Authorization> = if auth_path.exists() {
+        serde_json::from_str(&std::fs::read_to_string(&auth_path)?)
+            .map_err(|e| BidError::new(format!("解析 {AUTHORIZATIONS_FILE} 失败: {e}")))?
+    } else {
+        Vec::new()
+    };
+
+    let to_project = current_project_key(&manifest);
+    auths.retain(|a| !(a.material_id == material_id && a.to_project == to_project));
+    auths.push(Authorization {
+        material_id: material_id.to_string(),
+        from_project: material.source_project.clone(),
+        to_project,
+        authorized_by: authorized_by.trim().to_string(),
+        authorized_at: now_string(),
+        scope: if scope.trim().is_empty() {
+            "仅用于本项目投标文件".to_string()
+        } else {
+            scope.trim().to_string()
+        },
+        expires_at: expires_at
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        revoked_at: None,
+    });
+    let json = serde_json::to_string_pretty(&auths)
+        .map_err(|e| BidError::new(format!("授权记录序列化失败: {e}")))?;
+    std::fs::write(&auth_path, format!("{json}\n"))?;
+    Ok(())
+}
+
 /// 失败原因（CLI 的 `REPORT FAIL <...>` 用）。
 pub fn failure_reasons(report: &HealthReport) -> Vec<String> {
     let mut out = Vec::new();
@@ -595,7 +659,7 @@ fn analyze_materials(
     }
 }
 
-fn current_project_key(manifest: &ProjectManifest) -> String {
+pub(crate) fn current_project_key(manifest: &ProjectManifest) -> String {
     manifest
         .project_id
         .as_deref()
@@ -670,7 +734,7 @@ fn marker_id(kind: &str, id: &str) -> String {
     format!("<!-- {kind}: {id} -->")
 }
 
-fn now_string() -> String {
+pub(crate) fn now_string() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1055,6 +1119,33 @@ mod tests {
         let report = analyze(&dir).unwrap();
         assert_eq!(report.scoring.responded, 1);
         assert!(report.scoring.items[0].status == "responded");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn authorization_is_written_and_unblocks_material() {
+        let dir = base_project("authorize");
+        authorize_material(
+            &dir,
+            "M01",
+            "李四",
+            "测试授权",
+            Some("2099-12-31".to_string()),
+        )
+        .unwrap();
+        let report = analyze(&dir).unwrap();
+        assert_eq!(report.materials.pending, 0);
+        assert_eq!(report.materials.authorized, 1);
+        let raw = fs::read_to_string(dir.join(AUTHORIZATIONS_FILE)).unwrap();
+        assert!(raw.contains("李四"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn authorization_requires_known_material() {
+        let dir = base_project("authorize-unknown");
+        let err = authorize_material(&dir, "M99", "李四", "测试", None).unwrap_err();
+        assert!(err.to_string().contains("M99"));
         let _ = fs::remove_dir_all(&dir);
     }
 

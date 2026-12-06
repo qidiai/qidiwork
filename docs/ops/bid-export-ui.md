@@ -54,3 +54,16 @@ pub async fn bid_export_md(
   - 模板相关错误 —— 安装包缺 `resources/templates/bid-engineering-blue-v1.docx`。
   - `选择文件失败: ...` —— 系统文件框不可用（`dialog:allow-open` 权限或运行环境问题）。
 - 导出只写文件、不做结构校验；需要 24 项校验请走 CLI `bid_export`（见 `bid-export-cli.md`）。
+
+## 标书体检入口（P1）
+
+主窗口右下角新增 **「🩺 标书体检」** 悬浮按钮（在「导出标书」上方），打开
+`gui/src/components/BidHealthModal.vue`。
+
+- 选择标书项目目录（需含 `bid.project.json`），点「运行体检」。
+- 结果展示：评分响应矩阵、废标项、资料引用与授权、结构问题。
+- 待授权资料可点「授权…」，填写授权人、授权范围、有效期后确认；后端写
+  `bid.authorizations.json` 并自动重新体检。
+- 报告写到项目目录 `标书体检报告.md`，可点「打开报告」用系统默认程序打开。
+- 后端命令：`bid_health_report` / `bid_health_authorize`（`commands.rs`，注册于 `lib.rs`）；
+  `capabilities/default.json` 新增 `opener:allow-open-path` 以打开报告文件。

@@ -1278,6 +1278,72 @@ pub async fn bid_export_md(
     })
 }
 
+/// 标书体检结果：报告 + 落盘路径 + Markdown 原文。
+#[derive(Serialize)]
+pub struct BidHealthResult {
+    pub report: crate::office::bid::audit::HealthReport,
+    pub report_path: String,
+    pub report_markdown: String,
+}
+
+/// 标书体检：评分响应 + 废标核对 + 资料授权 + 结构问题。
+#[tauri::command]
+pub async fn bid_health_report(project_dir: String) -> Result<BidHealthResult, String> {
+    if project_dir.trim().is_empty() {
+        return Err("项目目录为空".to_string());
+    }
+    let dir = PathBuf::from(project_dir);
+    tauri::async_runtime::spawn_blocking(move || {
+        let report = office::bid::audit::analyze(&dir)?;
+        let markdown = office::bid::audit::render_markdown(&report);
+        let path = dir.join(office::bid::audit::DEFAULT_REPORT_FILE);
+        std::fs::write(&path, &markdown)?;
+        Ok::<_, crate::office::bid::BidError>(BidHealthResult {
+            report,
+            report_path: path.display().to_string(),
+            report_markdown: markdown,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+/// 记录一次跨项目资料复用授权；写 `bid.authorizations.json`。
+///
+/// 这是用户明确点击“确认授权”后的落盘动作；未授权不得调用。
+#[tauri::command]
+pub async fn bid_health_authorize(
+    project_dir: String,
+    material_id: String,
+    authorized_by: String,
+    scope: String,
+    expires_at: Option<String>,
+) -> Result<(), String> {
+    if project_dir.trim().is_empty() {
+        return Err("项目目录为空".to_string());
+    }
+    if material_id.trim().is_empty() {
+        return Err("资料编号为空".to_string());
+    }
+    if authorized_by.trim().is_empty() {
+        return Err("请填写授权人".to_string());
+    }
+    let dir = PathBuf::from(project_dir);
+    tauri::async_runtime::spawn_blocking(move || {
+        office::bid::audit::authorize_material(
+            &dir,
+            &material_id,
+            &authorized_by,
+            &scope,
+            expires_at,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
 /// 下载 GUI 更新包到 `%TEMP%\qidiwork-update\`(施工规格 2026-11-17 §U.3)。
 ///
 /// 流式写盘 + 边写边算 sha256(不整包进内存),超限 / 摘要不符 / 验签失败

@@ -205,6 +205,7 @@ async function authorize(): Promise<void> {
           <div class="cards">
             <div class="card"><span class="num">{{ result.report.scoring.missing }}</span><span class="lbl">评分缺项</span></div>
             <div class="card"><span class="num">{{ result.report.scoring.partial }}</span><span class="lbl">部分响应</span></div>
+            <div class="card"><span class="num">{{ result.report.disqualification.missing }}</span><span class="lbl">废标未核对</span></div>
             <div class="card"><span class="num">{{ result.report.materials.pending }}</span><span class="lbl">待授权资料</span></div>
             <div class="card"><span class="num">{{ result.report.structure.problems.length }}</span><span class="lbl">结构问题</span></div>
           </div>
@@ -219,6 +220,20 @@ async function authorize(): Promise<void> {
                 <td>{{ row.title }}</td>
                 <td class="right">{{ row.max_score || "—" }}</td>
                 <td><span class="badge" :class="statusClass(row.status)">{{ scoringStatus(row.status) }}</span></td>
+                <td class="detail">{{ row.detail }}</td>
+              </tr>
+            </tbody>
+          </table>
+
+          <h3>废标项核对</h3>
+          <p v-if="result.report.disqualification.total === 0" class="hint">未配置废标项。</p>
+          <table v-else class="tbl">
+            <thead><tr><th>编号</th><th>条款</th><th>状态</th><th>说明</th></tr></thead>
+            <tbody>
+              <tr v-for="row in result.report.disqualification.items" :key="row.id">
+                <td>{{ row.id }}</td>
+                <td>{{ row.title }}</td>
+                <td><span class="badge" :class="statusClass(row.status)">{{ row.status === "checked" ? "已核对" : "未核对" }}</span></td>
                 <td class="detail">{{ row.detail }}</td>
               </tr>
             </tbody>
@@ -404,7 +419,7 @@ async function authorize(): Promise<void> {
 
 .cards {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(5, 1fr);
   gap: 8px;
 }
 

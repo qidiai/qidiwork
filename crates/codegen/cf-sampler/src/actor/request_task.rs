@@ -25,8 +25,8 @@ use crate::config::{RetryPolicy, SamplerConfig};
 use crate::events::{SamplingErrorInfo, SamplingErrorKind, SamplingEvent};
 use crate::metrics::InferenceLatencyStats;
 use crate::retry::{
-    self as retry_mod, RetryDecision, clone_error, is_failover_error, resolve_failover_max_retries,
-    resolve_max_retries,
+    self as retry_mod, RetryDecision, clone_error, is_failover_eligible,
+    resolve_failover_max_retries, resolve_max_retries,
 };
 use crate::stream::{stream_chat_completions, stream_messages, stream_responses};
 use crate::types::RequestId;
@@ -380,7 +380,8 @@ async fn apply_retry_decision(
     // of the full budget (minutes of backoff against a dead endpoint).
     // Never raises the cap, so QIDI_MAX_RETRIES / model config stay a
     // global upper bound; without fallbacks the budget is unchanged.
-    let max_retries = if !fallback_queue.is_empty() && is_failover_error(err) {
+    let failover_eligible = is_failover_eligible(err, retry_policy.failover_on_rate_limit);
+    let max_retries = if !fallback_queue.is_empty() && failover_eligible {
         max_retries.min(failover_max_retries)
     } else {
         max_retries
@@ -554,6 +555,7 @@ async fn apply_retry_decision(
                 client,
                 fallback_queue,
                 tried_models,
+                retry_policy.failover_on_rate_limit,
             ) {
                 return true;
             }
@@ -577,8 +579,9 @@ fn try_model_failover(
     client: &mut SamplingClient,
     fallback_queue: &mut VecDeque<SamplerConfig>,
     tried_models: &mut Vec<String>,
+    allow_rate_limit: bool,
 ) -> bool {
-    if fallback_queue.is_empty() || !is_failover_error(err) {
+    if fallback_queue.is_empty() || !is_failover_eligible(err, allow_rate_limit) {
         return false;
     }
     while let Some(mut next) = fallback_queue.pop_front() {
@@ -1216,6 +1219,16 @@ mod tests {
         }
     }
 
+    fn rate_limited() -> SamplingError {
+        SamplingError::Api {
+            status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+            message: "slow down".to_string(),
+            model_metadata: None,
+            retry_after_secs: None,
+            should_retry: None,
+        }
+    }
+
     /// P1 regression: a failover switch must retarget the request's explicit
     /// model override. `apply_defaults` never overwrites an existing value,
     /// so a stale override keeps the failed model in the request body and
@@ -1243,6 +1256,7 @@ mod tests {
             &mut client,
             &mut queue,
             &mut tried,
+            false,
         ));
         assert_eq!(request.model.as_deref(), Some("glm-5.2"));
         assert_eq!(config.model, "glm-5.2");
@@ -1257,6 +1271,7 @@ mod tests {
             &mut client,
             &mut queue,
             &mut tried,
+            false,
         ));
         assert_eq!(request.model.as_deref(), Some("kimi-k3"));
         assert_eq!(config.model, "kimi-k3");
@@ -1270,6 +1285,7 @@ mod tests {
             &mut client,
             &mut queue,
             &mut tried,
+            false,
         ));
         assert_eq!(request.model.as_deref(), Some("kimi-k3"));
     }
@@ -1295,8 +1311,51 @@ mod tests {
             &mut client,
             &mut queue,
             &mut tried,
+            false,
         ));
         assert_eq!(request.model.as_deref(), Some("agnes-2.0-flash"));
         assert_eq!(retry_count, 3);
+    }
+
+    /// 429 is not failover-eligible by default; critical verification agents
+    /// opt in via `RetryPolicy::failover_on_rate_limit`.
+    #[test]
+    fn rate_limited_error_switches_only_when_opted_in() {
+        let mut config = failover_config("agnes-2.0-flash");
+        let mut client = SamplingClient::new(config.clone()).expect("client builds");
+        let mut queue: VecDeque<SamplerConfig> = [failover_config("glm-5.2")].into();
+        let mut tried = vec![config.model.clone()];
+        let mut retry_count = 0;
+        let mut request = ConversationRequest {
+            model: Some("agnes-2.0-flash".to_string()),
+            ..ConversationRequest::default()
+        };
+
+        assert!(!try_model_failover(
+            &rate_limited(),
+            &mut retry_count,
+            &mut request,
+            &mut config,
+            &mut client,
+            &mut queue,
+            &mut tried,
+            false,
+        ));
+        assert_eq!(config.model, "agnes-2.0-flash");
+        assert_eq!(queue.len(), 1);
+
+        assert!(try_model_failover(
+            &rate_limited(),
+            &mut retry_count,
+            &mut request,
+            &mut config,
+            &mut client,
+            &mut queue,
+            &mut tried,
+            true,
+        ));
+        assert_eq!(request.model.as_deref(), Some("glm-5.2"));
+        assert_eq!(config.model, "glm-5.2");
+        assert_eq!(retry_count, 0);
     }
 }

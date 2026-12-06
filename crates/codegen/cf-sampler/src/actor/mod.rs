@@ -134,6 +134,9 @@ impl SamplerActor {
             SamplerCommand::UpdateConfig { config } => {
                 self.state.update_config(*config);
             }
+            SamplerCommand::GetConfig { reply } => {
+                let _ = reply.send(self.state.config.clone());
+            }
             SamplerCommand::IsActive { request_id, reply } => {
                 let _ = reply.send(self.state.active_requests.contains_key(&request_id));
             }
@@ -141,5 +144,28 @@ impl SamplerActor {
                 let _ = reply.send(self.state.active_requests.len());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn get_config_reflects_updates() {
+        let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let config = SamplerConfig {
+            model: "primary".to_string(),
+            ..SamplerConfig::default()
+        };
+        let handle = SamplerActor::spawn(config, RetryPolicy::default(), event_tx);
+        assert_eq!(handle.get_config().await.unwrap().model, "primary");
+
+        let updated = SamplerConfig {
+            model: "fallback".to_string(),
+            ..SamplerConfig::default()
+        };
+        handle.update_config(updated);
+        assert_eq!(handle.get_config().await.unwrap().model, "fallback");
     }
 }

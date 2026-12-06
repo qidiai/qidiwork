@@ -195,6 +195,12 @@ pub struct RetryPolicy {
     /// After this many rate-limit (429) retries, escalate to the caller.
     /// Lower than `max_retries` because rate-limit waits can be long.
     pub rate_limit_retry_threshold: u32,
+    /// When true, a 429 rate-limit exhaustion is eligible for model
+    /// failover instead of failing the request. Only critical verification
+    /// subagents opt in; ordinary requests keep waiting/retrying rather
+    /// than silently switching models.
+    #[serde(default)]
+    pub failover_on_rate_limit: bool,
 }
 
 impl Default for RetryPolicy {
@@ -202,6 +208,7 @@ impl Default for RetryPolicy {
         Self {
             max_retries: DEFAULT_MAX_RETRIES,
             rate_limit_retry_threshold: RATE_LIMIT_RETRY_THRESHOLD,
+            failover_on_rate_limit: false,
         }
     }
 }
@@ -227,6 +234,7 @@ mod tests {
             policy.rate_limit_retry_threshold,
             RATE_LIMIT_RETRY_THRESHOLD
         );
+        assert!(!policy.failover_on_rate_limit);
     }
 
     /// Configs serialized before the field existed must keep deserializing.

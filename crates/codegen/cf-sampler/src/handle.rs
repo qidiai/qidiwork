@@ -82,6 +82,19 @@ impl SamplerHandle {
         });
     }
 
+    /// Clone the actor's current default sampling config.
+    ///
+    /// Returns `None` when the actor has shut down. Used by the session
+    /// to preserve spawn-time fallback chains across per-turn config
+    /// reconstruction.
+    pub async fn get_config(&self) -> Option<SamplerConfig> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let _ = self
+            .cmd_tx
+            .send(SamplerCommand::GetConfig { reply: reply_tx });
+        reply_rx.await.ok()
+    }
+
     /// Query whether a request is still in flight. Returns `false`
     /// for unknown / finished / cancelled ids.
     pub async fn is_active(&self, request_id: RequestId) -> bool {

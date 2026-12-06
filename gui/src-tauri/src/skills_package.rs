@@ -826,8 +826,9 @@ mod tests {
         std::fs::remove_dir_all(&dest).ok();
     }
 
-    /// 真实官方技能包回归:解压 30 个技能目录并逐条目核对长度(CRC 已由
-    /// read_entry_data 校验)。包不存在时跳过(其他机器上不会失败)。
+    /// 真实官方技能包回归:解压包内全部技能目录并逐条目核对长度(CRC 已由
+    /// read_entry_data 校验)。目录数量由中央目录推导,避免新增技能后断言过期。
+    /// 包不存在时跳过(其他机器上不会失败)。
     #[test]
     fn extract_official_package_if_present() {
         let path = std::env::var("QIDIWORK_SKILLS_PKG")
@@ -849,7 +850,27 @@ mod tests {
 
         let dest = temp_dir("official");
         let added = extract_zip_to_dir(&bytes, &dest).unwrap();
-        assert_eq!(added.len(), 30, "官方包应安装 30 个技能目录");
+        let expected_dirs: std::collections::BTreeSet<String> = entries
+            .iter()
+            .filter_map(|e| {
+                let parts = sanitize_name(&e.name).ok()?;
+                let top = parts.first()?.clone();
+                let is_dir = e.name.ends_with('/') || e.name.ends_with('\\');
+                (parts.len() > 1 || is_dir).then_some(top)
+            })
+            .collect();
+        assert_eq!(
+            added.len(),
+            expected_dirs.len(),
+            "官方包应安装 {} 个技能目录,实际:{}",
+            expected_dirs.len(),
+            added.len()
+        );
+        assert_eq!(
+            added.iter().cloned().collect::<std::collections::BTreeSet<_>>(),
+            expected_dirs,
+            "解压出的技能目录与包内中央目录不一致"
+        );
 
         // 逐条目:解压结果必须与中央目录声明的原始长度完全一致
         let mut got_total = 0usize;

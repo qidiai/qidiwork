@@ -45,6 +45,15 @@ pub const SKELETON_CHAPTER: &str = "chapters/01-概述.md";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectManifest {
     pub title: String,
+    /// 项目唯一标识；资料跨项目授权按它比对，缺省回退到 `title`。
+    #[serde(default)]
+    pub project_id: Option<String>,
+    /// 招标人（只进体检报告，不参与门禁）。
+    #[serde(default)]
+    pub client: Option<String>,
+    /// 投标截止日期（`YYYY-MM-DD`，只进报告）。
+    #[serde(default)]
+    pub bid_deadline: Option<String>,
     #[serde(default)]
     pub style_id: Option<String>,
     #[serde(default)]
@@ -74,6 +83,9 @@ pub fn create_skeleton(dir: &Path, title: &str) -> BidResult<()> {
 
     let manifest = ProjectManifest {
         title: title.trim().to_string(),
+        project_id: None,
+        client: None,
+        bid_deadline: None,
         style_id: None,
         figure_width_cm: None,
         max_pages: None,
@@ -181,7 +193,7 @@ pub fn validate_project(dir: &Path) -> BidResult<Vec<String>> {
 }
 
 /// 章节文件路径列表：显式列表优先（缺文件即 Err），否则 `chapters/*.md` 文件名升序。
-fn chapter_paths(dir: &Path, manifest: &ProjectManifest) -> BidResult<Vec<PathBuf>> {
+pub(crate) fn chapter_paths(dir: &Path, manifest: &ProjectManifest) -> BidResult<Vec<PathBuf>> {
     if manifest.chapters.is_empty() {
         let files = list_chapters_dir(dir)?;
         if files.is_empty() {
@@ -404,6 +416,9 @@ mod tests {
     fn write_manifest_full(dir: &Path, style_id: Option<String>, chapters: Vec<String>) {
         let manifest = ProjectManifest {
             title: TITLE.to_string(),
+            project_id: None,
+            client: None,
+            bid_deadline: None,
             style_id,
             figure_width_cm: None,
             max_pages: None,

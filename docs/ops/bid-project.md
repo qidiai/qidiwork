@@ -30,7 +30,10 @@ CLI 位置：`gui/src-tauri/cli/src/bin/bid_project.rs`（crate `qidiwork-cli`�
 
 ```json
 {
+  "project_id": "ah-2026-gaobiao-001",
   "title": "某县2026年度高标准农田建设项目施工组织设计",
+  "client": "某县农业农村局",
+  "bid_deadline": "2026-12-20",
   "style_id": null,
   "figure_width_cm": null,
   "max_pages": null,
@@ -38,6 +41,9 @@ CLI 位置：`gui/src-tauri/cli/src/bin/bid_project.rs`（crate `qidiwork-cli`�
   "chapters": []
 }
 ```
+
+- `project_id`：项目唯一标识；资料跨项目授权按它比对，缺省回退到 `title`。
+- `client` / `bid_deadline`：只进体检报告，不参与门禁。
 
 - `title`：书名。**各 md 文件自己的 H1 一律忽略**，书名只认这里。
 - `chapters` 为 `[]` 或缺省 → 取 `chapters/*.md` **按文件名升序**（推荐 `01-`/`02-` 前缀）；
@@ -61,7 +67,7 @@ GFM 表格、整行 `![图注](路径)` 成图（连写 3 行合成三栏图桌�
 所以 `chapters/01-概述.md` 里写 `![施工现场平面布置](assets/image3.png)`，
 指向 `<proj>/assets/image3.png`（写成 `chapters/assets/…` 会找不到图）。
 
-## 三个子命令
+## 四个子命令
 
 在工作目录 `gui/src-tauri` 下执行：
 
@@ -74,6 +80,9 @@ bid_project build <dir> [-o <out.docx>] [--no-number] [--compact] [--max-pages <
 
 # 3) 体检：不导出，只查清单 / 章节文件 / 图片引用 / 结构合法性
 bid_project check <dir>
+
+# 4) 标书体检：评分响应 + 废标核对 + 资料授权 → 标书体检报告.md
+bid_project report <dir> [-o <report.md>]
 ```
 
 - `build` 默认自动编号：合并完成后**统一重号**（`第N章` / `N.M` / `N.M.K`），
@@ -94,6 +103,18 @@ bid_project check <dir>
   `max_pages_source`（`cli|manifest|none`）恒有，`pages` 仅在测到页数时出现。
 - `check` 健康 → `PROJECT OK` exit 0；有问题 → `PROJECT FAIL <问题,逗号分隔>` exit 1。
 - `new` 在已有 `bid.project.json` 的目录上重复执行 → `ERROR 项目已存在` exit 2（不覆盖稿件）。
+
+## 标书体检（`bid_project report`）
+
+项目目录可选放三个文件：
+
+- `bid.scoring.json`：评分项 + 废标项。评分项 `response` 支持 `chapter` / `section` / `keywords`；章节内用 `<!-- 响应: S01 -->` 显式标记，废标项用 `<!-- 废标: D01 -->`。
+- `bid.materials.json`：人员、证书、业绩资料库。
+- `bid.authorizations.json`：跨项目复用授权记录（`material_id` / `to_project` / `expires_at`）。
+
+硬规则：跨项目复用资料必须在 `bid.authorizations.json` 有有效记录；没有记录 = 待授权 = `REPORT FAIL`。**未得到用户明确授权，不得把资料写入标书。** 同项目自有资料（`source_project` 等于当前项目）不需要额外授权。
+
+`report` 默认输出 `<dir>/标书体检报告.md`。退出码：`0` 通过，`1` 有评分缺项 / 未核对废标项 / 待授权资料 / 结构问题，`2` 参数或 JSON 解析错误。
 
 ## 完整示例
 

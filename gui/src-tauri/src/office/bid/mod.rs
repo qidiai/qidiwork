@@ -38,5 +38,6 @@ pub mod paths;
 pub mod path_guard;
 pub mod markdown;
 pub mod project;
+pub mod audit;
 pub mod import_docx;
 pub mod pages;

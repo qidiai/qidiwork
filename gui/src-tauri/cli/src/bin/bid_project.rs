@@ -28,6 +28,7 @@
 use std::path::{Path, PathBuf};
 use std::process::exit;
 
+use qidiwork_gui::office::bid::audit;
 use qidiwork_gui::office::bid::fill;
 use qidiwork_gui::office::bid::model::{BidExportResult, DocStyle};
 use qidiwork_gui::office::bid::pages;
@@ -37,7 +38,8 @@ use qidiwork_gui::office::bid::verify::{self, VerifyReport};
 
 const USAGE: &str = "用法: bid_project new <dir> --title <书名>\n       \
                      bid_project build <dir> [-o <out.docx>] [--no-number] [--compact] [--max-pages <N>]\n       \
-                     bid_project check <dir>";
+                     bid_project check <dir>\n       \
+                     bid_project report <dir> [-o <report.md>]";
 
 /// 紧凑模板缺失时的固定错误行（§7.3：`--compact` 只认 `<style_id>-compact.docx`）
 const COMPACT_TEMPLATE_MISSING: &str = "紧凑模板缺失（先运行 gen_bid_template --compact）";
@@ -63,6 +65,7 @@ enum Cmd {
         max_pages: Option<u32>,
     },
     Check { dir: PathBuf },
+    Report { dir: PathBuf, out: Option<PathBuf> },
 }
 
 fn main() {
@@ -81,6 +84,7 @@ fn main() {
             max_pages,
         }) => run_build(&dir, out.as_deref(), number, compact, max_pages),
         Ok(Cmd::Check { dir }) => run_check(&dir),
+        Ok(Cmd::Report { dir, out }) => run_report(&dir, out.as_deref()),
         Err(msg) => error(&msg),
     }
 }
@@ -169,6 +173,14 @@ fn parse_args(args: Vec<String>) -> Result<Cmd, String> {
                 ));
             }
             Ok(Cmd::Check { dir })
+        }
+        "report" => {
+            if title.is_some() || no_number || max_pages.is_some() || compact {
+                return Err(format!(
+                    "report 不接受 --title/--no-number/--compact/--max-pages\n{USAGE}"
+                ));
+            }
+            Ok(Cmd::Report { dir, out })
         }
         other => Err(format!("未知子命令 {other}\n{USAGE}")),
     }
@@ -292,15 +304,21 @@ fn run_build(
 
     // §7.6：只有**有上限**时才拉起 WPS 实测（无上限不测、不打印 pages）；
     // 测量失败只警告：无法判定超页时不误报 exit 3
-    let measured = match max_pages {
+    let measured_stat = match max_pages {
         Some(_) => match pages::measure(&out_abs) {
-            Ok(stat) => Some(stat.pages),
+            Ok(stat) => Some(stat),
             Err(e) => {
                 eprintln!("WARN 页数测量失败: {e}");
                 None
             }
         },
         None => None,
+    };
+    let measured = measured_stat.as_ref().map(|s| s.pages);
+    let words = measured_stat.as_ref().map(|s| s.words);
+    let over_max_pages = match (measured, max_pages) {
+        (Some(n), Some(max)) => Some(n > max),
+        _ => None,
     };
 
     let summary = BidExportResult {
@@ -310,6 +328,9 @@ fn run_build(
         paragraphs: stats.paragraphs,
         tables: stats.tables,
         figures: stats.figures,
+        pages: measured,
+        words,
+        over_max_pages,
     };
     // 摘要 = `BidExportResult` 的 JSON + 上限来源（恒有）+ 实测页数（有上限且测得才追加）
     let mut summary_value = match serde_json::to_value(&summary) {
@@ -357,4 +378,59 @@ fn run_check(dir: &Path) -> ! {
         }
         Err(e) => error(&e.to_string()),
     }
+}
+
+/// `report`：评分响应 + 废标核对 + 资料授权 + 结构问题 → Markdown 体检报告。
+fn run_report(dir: &Path, out: Option<&Path>) -> ! {
+    let report = match audit::analyze(dir) {
+        Ok(r) => r,
+        Err(e) => error(&e.to_string()),
+    };
+    let markdown = audit::render_markdown(&report);
+    let out_path = out
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| dir.join(audit::DEFAULT_REPORT_FILE));
+    let out_abs = match absolute(&out_path) {
+        Ok(p) => p,
+        Err(e) => error(&e),
+    };
+    if let Some(parent) = out_abs.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        error(&format!("创建报告目录失败: {e}"));
+    }
+    if let Err(e) = std::fs::write(&out_abs, markdown) {
+        error(&format!("写报告失败: {e}"));
+    }
+
+    let summary = serde_json::json!({
+        "report": out_abs.display().to_string(),
+        "ok": report.ok,
+        "scoring": {
+            "total": report.scoring.total,
+            "responded": report.scoring.responded,
+            "partial": report.scoring.partial,
+            "missing": report.scoring.missing,
+        },
+        "disqualification": {
+            "total": report.disqualification.total,
+            "missing": report.disqualification.missing,
+        },
+        "materials": {
+            "total": report.materials.total,
+            "authorized": report.materials.authorized,
+            "pending": report.materials.pending,
+            "missing": report.materials.missing,
+        },
+        "structure_problems": report.structure.problems.len(),
+    });
+    println!("{summary}");
+    if report.ok {
+        println!("REPORT OK");
+        exit(0)
+    }
+    let reasons = audit::failure_reasons(&report);
+    println!("REPORT FAIL {}", reasons.join(","));
+    exit(EXIT_CHECK_FAIL)
 }

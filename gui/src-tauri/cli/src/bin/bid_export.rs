@@ -404,6 +404,8 @@ fn run_export_md(
         output_path: String::new(), // 由 --out 覆盖
         style_id: None,
         figure_width_cm: None,
+        // 只作结果字段透传;真正的红线判定仍走 PageCap(CLI > 清单 > 无)。
+        max_pages,
     };
     let cap = PageCap::resolve(max_pages, &base);
     export_and_verify(req, out, template, template_source, compact, pages, cap)

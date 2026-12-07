@@ -18,15 +18,15 @@ watch(sessionId, closeAllPreviews);
     <div class="tab-bar" aria-label="工作视图">
       <button class="tab" :class="{ active: !selected }" @click="activePreview = ''">任务工作台</button>
       <div v-for="tab in openPreviews" :key="tab.key" class="preview-tab" :class="{ active: tab.key === activePreview }">
-        <button class="tab" :title="tab.name" @click="activePreview = tab.key">{{ tab.name }}</button>
-        <button class="tab-close" :aria-label="`关闭 ${tab.name} 预览`" @click="closePreview(tab.key)">×</button>
+        <button class="tab" :title="tab.label" @click="activePreview = tab.key">{{ tab.label }}</button>
+        <button class="tab-close" :aria-label="`关闭 ${tab.label} 预览`" @click="closePreview(tab.key)">×</button>
       </div>
     </div>
     <div class="tab-body" :class="{ reviewing: selected }">
       <ChatView />
       <section v-if="selected" class="document-view" aria-label="成果文件预览">
-        <div class="document-head"><strong :title="selected.name">{{ selected.name }}</strong><button @click="activePreview = ''">收起预览</button></div>
-        <PreviewPane :key="selected.key" :task="selected.task" :name="selected.name" />
+        <div class="document-head"><strong :title="selected.label">{{ selected.label }}</strong><button @click="activePreview = ''">收起预览</button></div>
+        <PreviewPane :key="selected.key" :artifact="selected.artifact" />
       </section>
     </div>
   </main>

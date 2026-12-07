@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""发布前预检 `QIDIWORK_UPDATER_PUBKEY`(更新包验签公钥)。
+
+与客户端契约(gui/src-tauri/src/updater.rs 的 verify_ed25519)对齐:
+  - 公钥 = 标准 base64(解码后 **32 字节** Ed25519 raw 公钥);
+  - 编译期经 `option_env!("QIDIWORK_UPDATER_PUBKEY")` 注入,为空则跳过验签。
+
+本脚本在 build_release.ps1 最前面执行,拦下三类会让"发布出去的客户端永远
+验签失败 / 静默降级为不验签"的错误:
+  1. 环境变量缺失或为空(客户端会降级为不验签,而不是报错);
+  2. 不是标准 base64 / 解码后不是 32 字节;
+  3. 32 字节不是合法的 Ed25519 压缩点(例如带 URL-safe 字符、随机串、
+     或身份点等弱公钥)。
+
+用法:
+    python tools/release/validate-update-key.py                 # 读环境变量
+    python tools/release/validate-update-key.py --key <b64>     # 直接给值
+    python tools/release/validate-update-key.py --env OTHER_ENV
+
+成功打印 `OK: ...` 并返回 0;失败打印 `FAIL: ...` 到 stderr 并返回 1。
+纯 stdlib,不依赖 cryptography(构建机未装 Python 包也能跑)。
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import binascii
+import os
+import sys
+
+ENV_NAME = "QIDIWORK_UPDATER_PUBKEY"
+KEY_LEN = 32
+
+# Ed25519 域参数(curve25519: y^2 = x^2 + 1 + d*x^2*y^2, p = 2^255 - 19)。
+_P = 2**255 - 19
+_D = (-121665 * pow(121666, _P - 2, _P)) % _P
+_SQRT_M1 = pow(2, (_P - 1) // 4, _P)
+
+
+def _is_valid_ed25519_public_key(raw: bytes) -> tuple[bool, str]:
+    """校验 32 字节是否为合法的 Ed25519 压缩公钥(压缩 Edwards 点)。"""
+    if len(raw) != KEY_LEN:
+        return False, f"解码后长度是 {len(raw)} 字节,应为 {KEY_LEN}"
+
+    encoded = int.from_bytes(raw, "little")
+    # 最高位是 x 的符号位,其余 255 位是 y。
+    sign = encoded >> 255
+    y = encoded & ((1 << 255) - 1)
+
+    # 非规范编码:y >= p 时不同字节串会映射到同一个点了,解码必须拒绝。
+    if y >= _P:
+        return False, "y 坐标非规范编码(y >= 2^255 - 19)"
+
+    # 身份点(0, 1)编码为 01 00 ... 00:合法点但作为验签公钥是弱密钥。
+    if y == 1 and sign == 0:
+        return False, "公钥是 Ed25519 身份点(全零弱密钥),拒绝使用"
+
+    u = (y * y - 1) % _P
+    v = (_D * y * y + 1) % _P
+
+    # x = sqrt(u/v);按 RFC 8032 §5.1.3 用 x = u*v^3*(u*v^7)^((p-5)/8) 求根。
+    x = (u * pow(v, 3, _P) * pow(u * pow(v, 7, _P) % _P, (_P - 5) // 8, _P)) % _P
+    if (x * x * v - u) % _P != 0:
+        x = (x * _SQRT_M1) % _P
+        if (x * x * v - u) % _P != 0:
+            return False, "不是合法的 Ed25519 压缩点(模平方无解)"
+
+    if x == 0 and sign == 1:
+        return False, "x 符号位与解不一致(非规范编码)"
+
+    return True, ""
+
+
+def _decode_std_base64(value: str) -> tuple[bytes | None, str]:
+    """严格解码标准 base64:拒绝内部空白、URL-safe 字母表与非规范填充。"""
+    if any(ch.isspace() for ch in value):
+        return None, "含空白/换行(base64 不应有内部空白)"
+
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        return None, f"不是标准 base64:{exc}"
+
+    # b64encode 回写必须逐字节相等:挡住 padding 位非 0、`-_` 表等变体。
+    if base64.b64encode(raw).decode("ascii") != value:
+        return None, "base64 编码非规范(填充位或字母表不符合标准)"
+
+    return raw, ""
+
+
+def validate(value: str | None) -> tuple[bool, str]:
+    """校验公钥字符串;返回 (是否通过, 说明)。"""
+    if value is None:
+        return False, f"未设置环境变量 {ENV_NAME}(客户端会静默跳过验签)"
+
+    key = value.strip()
+    if not key:
+        return False, f"{ENV_NAME} 为空(客户端会静默跳过验签)"
+
+    raw, reason = _decode_std_base64(key)
+    if raw is None:
+        return False, reason
+
+    ok, reason = _is_valid_ed25519_public_key(raw)
+    if not ok:
+        return False, reason
+
+    return True, f"{ENV_NAME} 合法:base64 解码 {KEY_LEN} 字节,合法 Ed25519 公钥"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="校验更新包验签公钥(base64 编码的 32 字节 Ed25519 公钥)",
+    )
+    parser.add_argument("--key", help="直接传入公钥值(优先于环境变量)")
+    parser.add_argument(
+        "--env",
+        default=ENV_NAME,
+        help=f"读取的环境变量名(默认 {ENV_NAME})",
+    )
+    args = parser.parse_args(argv)
+
+    value = args.key if args.key is not None else os.environ.get(args.env)
+    ok, message = validate(value)
+    if ok:
+        print(f"OK: {message}")
+        return 0
+    print(f"FAIL: {message}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

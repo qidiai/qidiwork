@@ -26,6 +26,13 @@
       "devCsp": "default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'self'; img-src 'self' data: blob:; media-src blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; frame-src 'self' blob: http://localhost:5173; connect-src 'self' ipc: http://ipc.localhost ws://localhost:5173"
     }
   },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["qidiwork"]
+      }
+    }
+  },
   "bundle": {
     "active": true,
     "targets": ["nsis"],

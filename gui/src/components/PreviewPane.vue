@@ -10,10 +10,13 @@ const DocxPreview = defineAsyncComponent(() => import("./DocxPreview.vue"));
 const XlsxPreview = defineAsyncComponent(() => import("./XlsxPreview.vue"));
 const PdfPreview = defineAsyncComponent(() => import("./PdfPreview.vue"));
 const MdPreview = defineAsyncComponent(() => import("./MdPreview.vue"));
-import { openPreviewArtifact } from "../composables/useOffice";
+import { openPreviewArtifact, fileNameOf, type ArtifactRef } from "../composables/useOffice";
 import { pushSystem } from "../composables/useAgent";
 
-const props = defineProps<{ task: string; name: string }>();
+const props = defineProps<{ artifact: ArtifactRef }>();
+
+/** 展示名/扩展名判定都来自引用里的 path(引用不再携带 name)。 */
+const name = computed(() => fileNameOf(props.artifact.path));
 
 // 手动刷新:agent 重写产物后重挂当前渲染器(各预览组件只在挂载时读取)
 const reloadNonce = ref(0);
@@ -21,8 +24,8 @@ const reloadNonce = ref(0);
 type Renderer = "docx" | "xlsx" | "pdf" | "md" | "unsupported";
 
 const renderer = computed<Renderer>(() => {
-  const dot = props.name.lastIndexOf(".");
-  const ext = dot >= 0 ? props.name.slice(dot + 1).toLowerCase() : "";
+  const dot = props.artifact.path.lastIndexOf(".");
+  const ext = dot >= 0 ? props.artifact.path.slice(dot + 1).toLowerCase() : "";
   if (ext === "docx") return "docx";
   if (ext === "xlsx" || ext === "xls") return "xlsx";
   if (ext === "pdf") return "pdf";
@@ -32,7 +35,7 @@ const renderer = computed<Renderer>(() => {
 
 async function openInSystem(): Promise<void> {
   try {
-    await openPreviewArtifact(props.task, props.name);
+    await openPreviewArtifact(props.artifact);
   } catch (e) {
     pushSystem(`打开失败:${String(e)}`);
   }
@@ -43,10 +46,10 @@ async function openInSystem(): Promise<void> {
   <div class="preview-wrap">
     <!-- :key 强制重建实例(k3 审计 W1):文件切换 + 手动刷新都走重挂载,
          各预览组件只在挂载时读取文件 -->
-    <DocxPreview v-if="renderer === 'docx'" :key="task + ':' + name + ':' + reloadNonce" :task="task" :name="name" />
-    <XlsxPreview v-else-if="renderer === 'xlsx'" :key="task + ':' + name + ':' + reloadNonce" :task="task" :name="name" />
-    <PdfPreview v-else-if="renderer === 'pdf'" :key="task + ':' + name + ':' + reloadNonce" :task="task" :name="name" />
-    <MdPreview v-else-if="renderer === 'md'" :key="task + ':' + name + ':' + reloadNonce" :task="task" :name="name" />
+    <DocxPreview v-if="renderer === 'docx'" :key="artifact.path + ':' + artifact.registered_at + ':' + reloadNonce" :artifact="artifact" />
+    <XlsxPreview v-else-if="renderer === 'xlsx'" :key="artifact.path + ':' + artifact.registered_at + ':' + reloadNonce" :artifact="artifact" />
+    <PdfPreview v-else-if="renderer === 'pdf'" :key="artifact.path + ':' + artifact.registered_at + ':' + reloadNonce" :artifact="artifact" />
+    <MdPreview v-else-if="renderer === 'md'" :key="artifact.path + ':' + artifact.registered_at + ':' + reloadNonce" :artifact="artifact" />
     <div v-else class="center-hint">
       <p class="fallback-title">该格式暂不支持网页预览</p>
       <p class="fallback-desc">{{ name }}</p>

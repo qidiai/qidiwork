@@ -29,10 +29,22 @@ for (const relative of ['src-tauri/src/acp/bridge.rs', 'tests/orchestra-t2-bridg
   console.log(`${relative} SHA256 ${createHash('sha256').update(fs.readFileSync(path.join(gui, relative))).digest('hex')}`);
 }
 console.log('编译真实ACP桥与传输层，不复制或替换业务逻辑；不覆盖Tauri命令装配或真实内核进程。');
-const result = spawnSync('cargo', ['test', '--manifest-path', path.join(dir, 'Cargo.toml'), '--offline', '--', '--nocapture'], {
+const env = { ...process.env, CARGO_TARGET_DIR: path.join(os.tmpdir(), 'qidi-acp-lifecycle-target') };
+const manifest = path.join(dir, 'Cargo.toml');
+// 优先离线;若本地 registry 缓存里的传递依赖恰好被 yank(离线解析会拒绝),
+// 回退联网解析。真正的测试失败在两种模式下都会失败,不会被掩盖。
+let result = spawnSync('cargo', ['test', '--manifest-path', manifest, '--offline', '--', '--nocapture'], {
   cwd: path.dirname(gui),
-  env: { ...process.env, CARGO_TARGET_DIR: path.join(os.tmpdir(), 'qidi-acp-lifecycle-target') },
+  env,
   stdio: 'inherit',
 });
+if (result.status !== 0) {
+  console.warn('离线依赖解析失败,回退联网解析后重试…');
+  result = spawnSync('cargo', ['test', '--manifest-path', manifest, '--', '--nocapture'], {
+    cwd: path.dirname(gui),
+    env,
+    stdio: 'inherit',
+  });
+}
 if (result.error) console.error(result.error.message);
 process.exitCode = result.status ?? 1;

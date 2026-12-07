@@ -163,6 +163,33 @@ fn read_stored(home: &Path) -> Option<StoredAuth> {
     map.get(&scope_key()).cloned()
 }
 
+/// 充值模块(Rust 侧)需要的凭据投影:精确 scope 的 user_id + access token。
+///
+/// 刻意**不实现** `Debug` / `Serialize` / `Clone`:token 只允许参与 Rust 侧
+/// HTTP 请求,任何日志或 IPC 序列化都不应能拿到它。
+pub(crate) struct StoredCredentials {
+    /// 当前 scope 的 user_id(auth.json 缺失时为空串)。
+    pub(crate) user_id: String,
+    /// 当前 scope 的 access token(已是 trim 后的非空值)。
+    pub(crate) access_token: String,
+}
+
+/// 读取当前 scope 的 access token 与 user_id(未登录/空 token → None)。
+///
+/// 复用 [`read_stored`] 的精确 scope 命中规则,不做跨 scope 兜底;token 只在
+/// 返回值里交给 Rust 调用方,绝不进入前端响应。
+pub(crate) fn read_credentials(home: &Path) -> Option<StoredCredentials> {
+    let stored = read_stored(home)?;
+    let access_token = stored.key.trim().to_string();
+    if access_token.is_empty() {
+        return None;
+    }
+    Some(StoredCredentials {
+        user_id: stored.user_id.trim().to_string(),
+        access_token,
+    })
+}
+
 // ------------------------------------------------------------- 状态查询 --
 
 /// 组装配号状态:本地读 token → 在线拉 /v1/user。
@@ -543,6 +570,36 @@ mod tests {
         .unwrap();
         let stored = read_stored(&dir).expect("多记录也应命中当前 scope");
         assert_eq!(stored.key, "tok3");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_credentials_requires_exact_scope_and_non_blank_token() {
+        let dir = std::env::temp_dir().join(format!(
+            "qidiwork-auth-creds-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = auth_json_path(&dir);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let key = scope_key();
+
+        std::fs::write(
+            &path,
+            format!(r#"{{"{key}":{{"key":" tok ","user_id":" u_1 "}}}}"#),
+        )
+        .unwrap();
+        let creds = read_credentials(&dir).expect("精确 scope 应返回凭据");
+        assert_eq!(creds.access_token, "tok");
+        assert_eq!(creds.user_id, "u_1");
+
+        // 空 token 视为未登录,不得把空串当成可用凭据。
+        std::fs::write(
+            &path,
+            format!(r#"{{"{key}":{{"key":"   ","user_id":"u_1"}}}}"#),
+        )
+        .unwrap();
+        assert!(read_credentials(&dir).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

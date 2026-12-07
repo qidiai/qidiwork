@@ -63,13 +63,7 @@ impl SpawnConfig {
             args: std::env::var("QIDIWORK_AGENT_ARGS")
                 .ok()
                 .map(|a| a.split_whitespace().map(String::from).collect())
-                .unwrap_or_else(|| {
-                    vec![
-                        "agent".into(),
-                        "--ack-no-sandbox".into(),
-                        "stdio".into(),
-                    ]
-                }),
+                .unwrap_or_else(|| vec!["agent".into(), "--ack-no-sandbox".into(), "stdio".into()]),
             cwd,
         }
     }
@@ -124,9 +118,7 @@ impl AgentProcess {
         // issuer 无效(如 http:// 或空 host)时在 command.spawn() 前拒绝,
         // 不把明文 issuer 传给内核。原始 issuer 错误拼入 Other,便于排障。
         crate::auth::inject_oauth_env(&mut command).map_err(|e| {
-            TransportError::Other(format!(
-                "OAuth issuer 配置无效,拒绝启动 agent 子进程: {e}"
-            ))
+            TransportError::Other(format!("OAuth issuer 配置无效,拒绝启动 agent 子进程: {e}"))
         })?;
 
         let mut child = command.spawn().map_err(TransportError::Io)?;
@@ -326,10 +318,13 @@ enum LineRead {
     Line { truncated: bool },
 }
 
-/// 分块有界读行:`read_until` 会为超长行完整分配内存(防 OOM 不彻底),
-/// 这里按块读入,超过 cap 后剩余字节只计数、不入缓冲,直到真实行尾。
-/// 行尾的 `\r\n`/`\n` 在未截断时剥离——JSON-RPC over newline 协议下行
-/// 内容本身不含裸换行,剥离不损伤载荷。
+/// 分块有界读行。
+///
+/// 旧实现用 `read_until(b'\n')` 再做截断:单行 5 GB 时会**先**把整行读进
+/// 缓冲再截断,cap 形同虚设(体检 P2 内存峰值)。这里改为在 `BufReader`
+/// 的内部缓冲上逐块扫描换行,只把前 `cap` 字节拷进 `buf`,超出部分只计数
+/// 丢弃——峰值内存 ≈ cap + BufReader 容量。超限后仍继续消费到真实行尾,
+/// 不能把一行拆成多行投递。行尾的 `\r\n`/`\n` 在未截断时剥离。
 async fn read_bounded_line<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
     buf: &mut Vec<u8>,
@@ -337,27 +332,27 @@ async fn read_bounded_line<R: AsyncRead + Unpin>(
 ) -> std::io::Result<LineRead> {
     buf.clear();
     let mut overflow = 0usize;
+    let mut saw_bytes = false;
     loop {
-        let before = buf.len();
-        match reader.read_until(b'\n', buf).await {
-            Ok(0) => {
-                if before == 0 {
-                    return Ok(LineRead::Eof); // EOF 且无残留
-                }
-                break; // EOF,处理无换行结尾的最后一行
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if !saw_bytes && buf.is_empty() && overflow == 0 {
+                return Ok(LineRead::Eof); // EOF 且无残留
             }
-            Ok(_) => {
-                if buf.len() > cap {
-                    if overflow == 0 {
-                        overflow += before; // 行首到截断点也一并丢弃
-                    }
-                    overflow += buf.len() - before;
-                    buf.truncate(before);
-                } else if buf.ends_with(b"\n") {
-                    break;
-                }
-            }
-            Err(e) => return Err(e),
+            break; // EOF:无换行结尾的最后一行
+        }
+        saw_bytes = true;
+        let (take, newline) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        let room = cap.saturating_sub(buf.len());
+        let keep = take.min(room);
+        buf.extend_from_slice(&available[..keep]);
+        overflow += take - keep;
+        reader.consume(take);
+        if newline {
+            break;
         }
     }
     if overflow > 0 {
@@ -434,8 +429,49 @@ fn spawn_stderr_task(stderr: impl AsyncRead + Unpin + Send + 'static) {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::job_object;
+    use super::{LineRead, read_bounded_line};
 
+    use tokio::io::BufReader;
     use tokio::process::Command;
+
+    /// P2 回归:超长行不得把整行分配进缓冲(cap 约束峰值),且不破坏后续行。
+    #[tokio::test]
+    async fn read_bounded_line_caps_memory_and_keeps_following_lines() {
+        let mut stream = vec![b'x'; 10_000];
+        stream.push(b'\n');
+        stream.extend_from_slice(b"next\r\n");
+        let mut reader = BufReader::with_capacity(64, &stream[..]);
+        let mut buf: Vec<u8> = Vec::with_capacity(64);
+
+        let first = read_bounded_line(&mut reader, &mut buf, 128).await.unwrap();
+        assert!(
+            matches!(first, LineRead::Line { truncated: true }),
+            "超长行必须标记截断"
+        );
+        assert!(
+            buf.len() <= 128,
+            "峰值缓冲被 cap 约束,实际 {} 字节",
+            buf.len()
+        );
+
+        let second = read_bounded_line(&mut reader, &mut buf, 128).await.unwrap();
+        assert!(matches!(second, LineRead::Line { truncated: false }));
+        assert_eq!(buf, b"next", "截断行不得吞掉下一行,也得剥掉 CRLF");
+
+        let third = read_bounded_line(&mut reader, &mut buf, 128).await.unwrap();
+        assert!(matches!(third, LineRead::Eof));
+    }
+
+    /// 恰好不超 cap 的多块行应完整保留(不能因为分块就误判超限)。
+    #[tokio::test]
+    async fn read_bounded_line_keeps_text_within_cap_across_chunks() {
+        let stream = b"0123456789abcdef\n";
+        let mut reader = BufReader::with_capacity(4, &stream[..]);
+        let mut buf: Vec<u8> = Vec::new();
+        let read = read_bounded_line(&mut reader, &mut buf, 64).await.unwrap();
+        assert!(matches!(read, LineRead::Line { truncated: false }));
+        assert_eq!(buf, b"0123456789abcdef");
+    }
 
     // JobGuard 纯单测:真实 Win32 句柄 + cmd 长驻子进程,验证
     // terminate() 即时整树回收(方案 v2 §D4 验收项)。

@@ -7,10 +7,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { probeDocx, renderDocx } from "../services/docxPreview";
 import { base64ToBytes } from "../services/bytes";
 import { handleLinkClick } from "../services/render";
-import { openPreviewArtifact } from "../composables/useOffice";
+import { openPreviewArtifact, type ArtifactRef } from "../composables/useOffice";
 import { pushSystem } from "../composables/useAgent";
 
-const props = defineProps<{ task: string; name: string }>();
+const props = defineProps<{ artifact: ArtifactRef }>();
 
 type Phase =
   | { kind: "loading" }
@@ -25,8 +25,9 @@ async function load(): Promise<void> {
   phase.value = { kind: "loading" };
   try {
     const b64 = await invoke<string>("office_read_file", {
-      task: props.task,
-      name: props.name,
+      task: props.artifact.task,
+      path: props.artifact.path,
+      registeredAt: props.artifact.registered_at,
     });
     const bytes = base64ToBytes(b64);
     const probe = await probeDocx(bytes);
@@ -48,7 +49,7 @@ async function openInSystem(): Promise<void> {
   // 与 ArtifactPanel「打开」同一错误反馈模式(deepseek 审计 W3):
   // manifest 过期/文件被删时 office_open 会 reject,需给用户可见反馈。
   try {
-    await openPreviewArtifact(props.task, props.name);
+    await openPreviewArtifact(props.artifact);
   } catch (e) {
     pushSystem(`打开失败:${String(e)}`);
   }

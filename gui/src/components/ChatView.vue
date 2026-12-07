@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, reactive, nextTick, computed, watch, onBeforeUnmount } from "vue";
-import { useAgentState, startSession, sendTask, cancelTurn, flushQueueNow, removeQueued, initAgent, loadEarlierMessages, replayNeedsConfirm, type ToolCallItem, type PromptImage } from "../composables/useAgent";
+import { useAgentState, startSession, sendTask, cancelTurn, flushQueueNow, removeQueued, initAgent, loadEarlierMessages, replayNeedsConfirm, pushSystem, type ToolCallItem, type PromptImage } from "../composables/useAgent";
 import { DOCUMENT_EXTENSIONS, MAX_DOCUMENT_BYTES, importDocument, readFileData, type OfficeDocument } from "../composables/useOfficeFiles";
 import { usePreviewTabs } from "../composables/usePreview";
 import { useOfficeState } from "../composables/useOffice";
@@ -315,8 +315,11 @@ async function send() {
   if (!canSend.value) return;
   const state = currentDraft.value;
   const template = selectedTemplate.value;
-  const focusedFile = preview.value?.task === currentTask.value
-    ? artifacts.value.find((a) => a.name === preview.value?.name) : undefined;
+  // 预览引用是 task+path+registered_at:同名产物不会拿错附件(P0-3)
+  const previewRef = preview.value?.artifact;
+  const focusedFile = previewRef && previewRef.task === currentTask.value
+    ? artifacts.value.find((a) => a.path === previewRef.path && a.registered_at === previewRef.registered_at)
+    : undefined;
   let target = sessionId.value;
   sending.value = true;
   preparing.value = true;
@@ -425,7 +428,8 @@ watch(sessionId, () => {
   dragDepth = 0;
   document.querySelectorAll<HTMLVideoElement>(".attachment-preview").forEach((video) => { if (video instanceof HTMLVideoElement) video.pause(); });
 });
-void initAgent();
+// 事件通道初始化已内建短退避重试;彻底失败要可见,不能静默失去全部流式事件。
+void initAgent().catch((e) => pushSystem(`实时事件通道初始化失败，请重启应用：${String(e)}`));
 </script>
 
 <template>
@@ -609,7 +613,7 @@ void initAgent();
     </div>
 
     <div class="composer-wrap">
-      <div v-if="preview" class="preview-context">正在查看：{{ preview.name }} · 可直接提出修改要求</div>
+      <div v-if="preview" class="preview-context">正在查看：{{ preview.label }} · 可直接提出修改要求</div>
       <div v-if="selectedTemplate" class="task-options">
         <strong>{{ selectedTemplate.title }}</strong>
         <label>交付格式

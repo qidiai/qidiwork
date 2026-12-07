@@ -40,7 +40,7 @@ use std::path::{Path, PathBuf};
 use super::model::{
     Block, CaptionMode, Chapter, FigureBlock, FigureItem, FigureLayout, GanttBlock, GanttTask,
 };
-use super::path_guard::{resolve_project_file, FileKind};
+use super::path_guard::{FileKind, resolve_project_file};
 use super::{BidError, BidResult};
 
 /// 解析 Markdown → (文档标题, 章节)；图片路径按 base_dir 解析成绝对路径并校验存在。
@@ -117,13 +117,35 @@ pub fn parse_chapter_markdown(
     Ok((chapter, p.warnings))
 }
 
-/// 去 BOM 后按行切分（两种模式共用）。
-fn lines_of(src: &str) -> Vec<&str> {
-    src.trim_start_matches('\u{feff}').lines().collect()
+/// 剥离 HTML 注释(`<!-- … -->`，支持跨行)。标书体检用 `<!-- 响应: S01 -->`、
+/// `<!-- 资料: M01 -->`、`<!-- 废标: D01 -->` 记录内部编号，这些标记只服务于
+/// 审计，**绝不能进入交付 DOCX**(体检 P1-2)。未闭合的注释吞掉其后全部内容
+/// (宁可少字,也不把内部标记漏到交付件)。
+pub(crate) fn strip_html_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 4..];
+        match after.find("-->") {
+            Some(end) => rest = &after[end + 3..],
+            None => {
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 去 BOM、剥离 HTML 注释后按行切分（两种模式共用）。
+fn lines_of(src: &str) -> Vec<String> {
+    let cleaned = strip_html_comments(src.trim_start_matches('\u{feff}'));
+    cleaned.lines().map(str::to_string).collect()
 }
 
 /// 逐行解析（单文件模式与项目模式共用；差异只在标题层级映射与缺图策略）。
-fn parse_lines(p: &mut MdParser<'_>, lines: &[&str]) -> BidResult<()> {
+fn parse_lines(p: &mut MdParser<'_>, lines: &[String]) -> BidResult<()> {
     let mut i = 0;
     while i < lines.len() {
         let text = lines[i].trim();
@@ -355,7 +377,10 @@ impl<'a> MdParser<'a> {
         } else if self.number && !matches_section_number(raw) {
             match level {
                 3 => format!("{}.{} {}", self.chapter_no, self.sec_no, raw),
-                _ => format!("{}.{}.{} {}", self.chapter_no, self.sec_no, self.sub_no, raw),
+                _ => format!(
+                    "{}.{}.{} {}",
+                    self.chapter_no, self.sec_no, self.sub_no, raw
+                ),
             }
         } else {
             raw.to_string()
@@ -373,7 +398,11 @@ impl<'a> MdParser<'a> {
         // 不安全路径（.. /绝对/UNC 等）在 resolve 阶段即硬 Err。
         let mut resolved: Vec<Option<PathBuf>> = Vec::with_capacity(run.len());
         for spec in run {
-            resolved.push(resolve_project_file(self.base_dir, &spec.path, FileKind::Image)?);
+            resolved.push(resolve_project_file(
+                self.base_dir,
+                &spec.path,
+                FileKind::Image,
+            )?);
         }
         let mut idx = 0;
         while idx < resolved.len() {
@@ -390,7 +419,8 @@ impl<'a> MdParser<'a> {
             }
             if usable >= 3 {
                 let mut items = Vec::with_capacity(3);
-                for (spec, canon_opt) in run[idx..idx + 3].iter().zip(resolved[idx..idx + 3].iter()) {
+                for (spec, canon_opt) in run[idx..idx + 3].iter().zip(resolved[idx..idx + 3].iter())
+                {
                     if let Some(canon) = canon_opt {
                         items.push(FigureItem {
                             path: canon.to_string_lossy().into_owned(),
@@ -456,7 +486,7 @@ impl<'a> MdParser<'a> {
     ///
     /// 判定：本行以 `|` 开头，且下一行也以 `|` 开头、每个单元格都是分隔单元格。
     /// 一旦判定为表格，列数不一致（表头/分隔行/数据行）就是**硬错误**，不再静默降级成段落。
-    fn try_table(&mut self, lines: &[&str], start: usize) -> BidResult<Option<usize>> {
+    fn try_table(&mut self, lines: &[String], start: usize) -> BidResult<Option<usize>> {
         let head_line = lines[start].trim();
         if !head_line.starts_with('|') || start + 1 >= lines.len() {
             return Ok(None);
@@ -483,7 +513,10 @@ impl<'a> MdParser<'a> {
             let cells = split_cells(line);
             if cells.len() != header.len() {
                 // 表头 = 第 1 行、分隔行 = 第 2 行
-                return Err(BidError::new(format!("表格第 {} 行列数不符", rows.len() + 3)));
+                return Err(BidError::new(format!(
+                    "表格第 {} 行列数不符",
+                    rows.len() + 3
+                )));
             }
             rows.push(cells);
             i += 1;
@@ -500,7 +533,7 @@ impl<'a> MdParser<'a> {
 /// - 首行 ```` ```gantt ```` 之后的文本 = 标题（可空 → 导出时不加图注）；
 /// - 行格式 `开始..结束 | 工序名`，空行忽略，格式不符 → `Err("横道图行格式错误: {line}")`；
 /// - 未闭合 → `Err("横道图代码块未闭合")`；无任何工序 → `Err("横道图至少需要一个工序")`。
-fn parse_gantt_fence(lines: &[&str], start: usize, info: &str) -> BidResult<(GanttBlock, usize)> {
+fn parse_gantt_fence(lines: &[String], start: usize, info: &str) -> BidResult<(GanttBlock, usize)> {
     let title = info.trim().to_string();
     let mut tasks: Vec<GanttTask> = Vec::new();
     let mut i = start + 1;
@@ -715,7 +748,12 @@ fn has_readable_number(text: &str) -> bool {
 /// 中文数字字符（`一`…`百`）个数。
 fn cn_num_len(text: &str) -> usize {
     text.chars()
-        .take_while(|c| matches!(c, '一' | '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十' | '百'))
+        .take_while(|c| {
+            matches!(
+                c,
+                '一' | '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十' | '百'
+            )
+        })
         .count()
 }
 
@@ -741,7 +779,13 @@ fn starts_with_cn_chapter(text: &str) -> bool {
     };
     let n = rest
         .chars()
-        .take_while(|c| c.is_ascii_digit() || matches!(c, '一' | '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十' | '百'))
+        .take_while(|c| {
+            c.is_ascii_digit()
+                || matches!(
+                    c,
+                    '一' | '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十' | '百'
+                )
+        })
         .count();
     n > 0 && rest.chars().nth(n) == Some('章')
 }
@@ -815,7 +859,8 @@ mod tests {
 
     /// 临时目录 + 复制一张真 PNG（解析器只校验存在性，但仍用真图，避免假文件）。
     fn tmp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("qidi-bid-p11-md-{tag}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("qidi-bid-p11-md-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::copy(asset_png(), dir.join(IMAGE)).unwrap();
@@ -831,6 +876,60 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// P1-2 回归:体检控制标记(`<!-- 响应/资料/废标: … -->`)必须从交付内容里
+    /// 剥掉——整行标记不产出段落,行内标记只保留标记之外的文字。
+    #[test]
+    fn control_markers_never_reach_delivery_blocks() {
+        let dir = tmp_dir("control-markers");
+        let src = "# 标题\n\n\
+                   ## 施工部署\n\n\
+                   流水施工。<!-- 响应: S01 -->\n\n\
+                   <!-- 资料: M01,M02 -->\n\n\
+                   <!-- 废标: D01 -->\n\n\
+                   收尾文字。\n";
+        let (_title, chapters) = parse_markdown(src, &dir).unwrap();
+        assert_eq!(chapters.len(), 1);
+        let texts: Vec<String> = chapters[0]
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Paragraph { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        for text in &texts {
+            assert!(!text.contains("<!--"), "控制标记不得进入交付段落: {text}");
+            assert!(!text.contains("响应:"), "控制标记不得进入交付段落: {text}");
+            assert!(!text.contains("M01"), "资料编号不得进入交付段落: {text}");
+            assert!(!text.contains("D01"), "废标编号不得进入交付段落: {text}");
+        }
+        assert!(
+            texts.iter().any(|t| t.contains("流水施工")),
+            "正文必须保留: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("收尾文字")),
+            "正文必须保留: {texts:?}"
+        );
+        // 只有标记的行不得留下空段落
+        assert!(
+            texts.iter().all(|t| !t.trim().is_empty()),
+            "纯标记行不得产出空段落: {texts:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 未闭合注释宁可吞掉后续内容,也不能把内部标记漏进交付。
+    #[test]
+    fn unclosed_comment_is_dropped_entirely() {
+        let src = "正文一\n<!-- 响应: S01\n内部备注\n--> \n正文二";
+        let out = strip_html_comments(src);
+        assert!(!out.contains("响应"), "out={out}");
+        assert!(!out.contains("内部备注"), "out={out}");
+        assert!(out.contains("正文一"));
+        assert!(out.contains("正文二"));
     }
 
     /// 1 个 H1 + 3 个 H2 → 标题正确、3 章、自动编号 第一章/第二章/第三章
@@ -929,7 +1028,11 @@ mod tests {
         assert_eq!(fig.caption_mode, CaptionMode::PerImage);
         assert_eq!(fig.items.len(), 1);
         assert_eq!(fig.items[0].caption.as_deref(), Some("图1"));
-        assert!(Path::new(&fig.items[0].path).is_absolute(), "{}", fig.items[0].path);
+        assert!(
+            Path::new(&fig.items[0].path).is_absolute(),
+            "{}",
+            fig.items[0].path
+        );
         assert!(Path::new(&fig.items[0].path).is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -938,9 +1041,8 @@ mod tests {
     #[test]
     fn parses_three_up_images() {
         let dir = tmp_dir("threeup");
-        let src = format!(
-            "# 标题\n\n## 三栏\n\n![图一]({IMAGE})\n![图二]({IMAGE})\n![图三]({IMAGE})\n"
-        );
+        let src =
+            format!("# 标题\n\n## 三栏\n\n![图一]({IMAGE})\n![图二]({IMAGE})\n![图三]({IMAGE})\n");
         let (_, chapters) = parse_markdown(&src, &dir).unwrap();
         let figs: Vec<&FigureBlock> = chapters[0]
             .blocks
@@ -993,10 +1095,7 @@ mod tests {
         let (_, chapters) = parse_markdown(src, &dir).unwrap();
         assert_eq!(
             headings(&chapters[0]),
-            vec![
-                (3u8, "1.5 已有".to_string()),
-                (3u8, "1.6 新增".to_string()),
-            ]
+            vec![(3u8, "1.5 已有".to_string()), (3u8, "1.6 新增".to_string()),]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1155,9 +1254,21 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                ("塘底清淤".to_string(), "2026-12-01".to_string(), "2026-12-10".to_string()),
-                ("管网敷设".to_string(), "2026-12-05".to_string(), "2026-12-20".to_string()),
-                ("路基整平".to_string(), "2026-12-15".to_string(), "2026-12-25".to_string()),
+                (
+                    "塘底清淤".to_string(),
+                    "2026-12-01".to_string(),
+                    "2026-12-10".to_string()
+                ),
+                (
+                    "管网敷设".to_string(),
+                    "2026-12-05".to_string(),
+                    "2026-12-20".to_string()
+                ),
+                (
+                    "路基整平".to_string(),
+                    "2026-12-15".to_string(),
+                    "2026-12-25".to_string()
+                ),
             ]
         );
         assert_eq!(chapters[0].title, "第一章 施工进度");
@@ -1181,7 +1292,11 @@ mod tests {
     #[test]
     fn gantt_bad_line_rejected() {
         let dir = tmp_dir("gantt-bad-line");
-        for bad in ["2026-12-01..2026-12-10", "2026-12-01 2026-12-10 | 塘底清淤", "2026-12-01..2026-12-10 | "] {
+        for bad in [
+            "2026-12-01..2026-12-10",
+            "2026-12-01 2026-12-10 | 塘底清淤",
+            "2026-12-01..2026-12-10 | ",
+        ] {
             let src = format!("# 标题\n\n## 施工进度\n\n```gantt\n{bad}\n```\n");
             let err = parse_markdown(&src, &dir).unwrap_err();
             assert!(
@@ -1288,7 +1403,10 @@ mod tests {
         let (chapter, _) = parse_chapter_markdown(src, &dir, false, "02-ch2", true).unwrap();
         assert_eq!(chapter.title, "二、主要施工方法");
         assert_eq!(headings(&chapter), vec![(3u8, "2.1 施工顺序".to_string())]);
-        assert_eq!(plain(&chapter), vec!["正文一。".to_string(), "正文二。".to_string()]);
+        assert_eq!(
+            plain(&chapter),
+            vec!["正文一。".to_string(), "正文二。".to_string()]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1300,7 +1418,10 @@ mod tests {
         let (chapter, _) = parse_chapter_markdown(src, &dir, false, "工程概况", true).unwrap();
         assert_eq!(chapter.title, "工程概况", "无可识别首行时用 fallback");
         assert_eq!(headings(&chapter), vec![(4u8, "1.1 项目概况".to_string())]);
-        assert_eq!(plain(&chapter), vec!["本项目为省级中心村建设项目。".to_string()]);
+        assert_eq!(
+            plain(&chapter),
+            vec!["本项目为省级中心村建设项目。".to_string()]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1313,7 +1434,10 @@ mod tests {
         // 首行判定层：量词（多级号未收尾 / 含标点）都不算章题
         assert!(detect_chapter_title(body_98).is_none(), "长句不得成章题");
         assert!(detect_chapter_title(body_106).is_none());
-        assert!(detect_chapter_title("29.32万平方米").is_none(), "带小数的量不是编号");
+        assert!(
+            detect_chapter_title("29.32万平方米").is_none(),
+            "带小数的量不是编号"
+        );
         assert!(detect_chapter_title("2.54万立方米").is_none());
         // 解析层：出现在正文里只能是段落，绝不产出标题
         let src = format!("# 工程概况\n\n{body_98}\n\n{body_106}\n");
@@ -1323,7 +1447,10 @@ mod tests {
             "正文数字行不得产出标题: {:?}",
             headings(&chapter)
         );
-        assert_eq!(plain(&chapter), vec![body_98.to_string(), body_106.to_string()]);
+        assert_eq!(
+            plain(&chapter),
+            vec![body_98.to_string(), body_106.to_string()]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1409,9 +1536,7 @@ mod tests {
     #[test]
     fn missing_image_breaks_three_up() {
         let dir = tmp_dir("break3");
-        let src = format!(
-            "# 工程概况\n\n![一]({IMAGE})\n![二](nope.png)\n![三]({IMAGE})\n"
-        );
+        let src = format!("# 工程概况\n\n![一]({IMAGE})\n![二](nope.png)\n![三]({IMAGE})\n");
         let (chapter, warnings) = parse_chapter_markdown(&src, &dir, false, "01", false).unwrap();
         assert_eq!(warnings, vec!["缺图: nope.png".to_string()]);
         let figs = figures(&chapter);

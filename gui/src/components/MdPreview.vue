@@ -8,10 +8,10 @@ import { ref, onMounted } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { renderMarkdown, handleLinkClick } from "../services/render";
 import { base64ToBytes } from "../services/bytes";
-import { openPreviewArtifact } from "../composables/useOffice";
+import { openPreviewArtifact, type ArtifactRef } from "../composables/useOffice";
 import { pushSystem } from "../composables/useAgent";
 
-const props = defineProps<{ task: string; name: string }>();
+const props = defineProps<{ artifact: ArtifactRef }>();
 
 const MD_MAX_BYTES = 2 * 1024 * 1024;
 
@@ -28,8 +28,9 @@ async function load(): Promise<void> {
   phase.value = { kind: "loading" };
   try {
     const b64 = await invoke<string>("office_read_file", {
-      task: props.task,
-      name: props.name,
+      task: props.artifact.task,
+      path: props.artifact.path,
+      registeredAt: props.artifact.registered_at,
       // 后端读文件前短路(k3 审计 Note5),免超大文件白走 IPC
       maxBytes: MD_MAX_BYTES,
     });
@@ -50,7 +51,7 @@ async function load(): Promise<void> {
 
 async function openInSystem(): Promise<void> {
   try {
-    await openPreviewArtifact(props.task, props.name);
+    await openPreviewArtifact(props.artifact);
   } catch (e) {
     pushSystem(`打开失败:${String(e)}`);
   }

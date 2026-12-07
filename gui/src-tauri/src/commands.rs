@@ -25,9 +25,9 @@ use crate::acp::{AcpBridge, BridgeEvent, ImagePayload, reconnect};
 use crate::office::{self, ArtifactCard, WorkspaceInfo, watch::ManifestWatch};
 use crate::persist::{self, PersistedSession};
 use crate::process::{AgentProcess, SpawnConfig};
+use crate::settings;
 use crate::skills;
 use crate::skills_package;
-use crate::settings;
 use crate::transport::AgentTransport;
 
 /// 全局 agent 句柄。None = 未启动/已退出。
@@ -104,12 +104,9 @@ async fn ensure_agent(app: &AppHandle, state: &AgentState) -> Result<Arc<AgentPr
 
     let home = app.path().home_dir().ok();
     let resource_dir = app.path().resource_dir().ok();
-    let process = AgentProcess::spawn(SpawnConfig::default_agent(
-        home,
-        resource_dir.as_deref(),
-    ))
-    .await
-    .map_err(String::from)?;
+    let process = AgentProcess::spawn(SpawnConfig::default_agent(home, resource_dir.as_deref()))
+        .await
+        .map_err(String::from)?;
 
     // 退出转发 + 状态清理:agent 崩溃后 GUI 可感知(bridge 侧另发
     // Disconnected 事件;恢复编排见 agent_recover)。
@@ -137,6 +134,83 @@ async fn ensure_agent(app: &AppHandle, state: &AgentState) -> Result<Arc<AgentPr
     *guard = Some(Arc::clone(&process));
     tracing::info!(pid = process.pid(), "agent 子进程已就绪");
     Ok(process)
+}
+
+/// 事件代际门:只有来自当前桥代际的事件才可处理/发射。
+fn event_generation_is_current(current: u64, event_generation: u64) -> bool {
+    current == event_generation
+}
+
+/// 把桥事件转成前端 payload(附带桥代际);旧代际返回 None。
+///
+/// 代际字段供前端做单调水位防御;旧事件在这里就被丢弃,绝不透传
+/// (体检 P1-3:检查必须发生在 `recv().await` 返回之后)。
+fn forwardable_payload(
+    event: &BridgeEvent,
+    bridge_generation: u64,
+    current_generation: u64,
+) -> Option<serde_json::Value> {
+    if !event_generation_is_current(current_generation, bridge_generation) {
+        return None;
+    }
+    let mut payload = serde_json::to_value(event).ok()?;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert(
+            "generation".to_string(),
+            serde_json::Value::from(bridge_generation),
+        );
+    }
+    Some(payload)
+}
+
+/// 挂桥事件转发任务。`prelude` 在订阅建立后执行(recover 用来补发恢复结果)。
+///
+/// 代际校验放在 `recv().await` 返回之后、任何处理/emit 之前:替换桥后,
+/// 旧桥队列里已取出或晚到的事件不会被发射(体检 P1-3)。
+fn spawn_bridge_event_forwarder<F>(
+    app: AppHandle,
+    bridge: Arc<AcpBridge>,
+    generation: u64,
+    prelude: F,
+) where
+    F: FnOnce(&AcpBridge) + Send + 'static,
+{
+    tauri::async_runtime::spawn(async move {
+        let mut rx = bridge.subscribe();
+        prelude(&bridge);
+        loop {
+            match rx.recv().await {
+                Ok(event) => {
+                    let current = app.state::<BridgeState>().generation();
+                    if !event_generation_is_current(current, generation) {
+                        break; // 桥已被替换:本转发任务退役
+                    }
+                    if let BridgeEvent::TurnCompleted { session_id, .. } = &event {
+                        // Turn-terminal linkage (permission fix 2, trigger B):
+                        // a permission request still pending when its turn ends
+                        // can never be answered. Drop it from the pending table
+                        // and report it as PermissionCancelled so the frontend
+                        // closes the dialog and clears a stuck busy flag.
+                        bridge.expire_permissions_for_session(session_id, "turn_ended");
+                    }
+                    // 再读一次:记录/清权限期间桥可能已被替换,旧事件不得上屏。
+                    let current = app.state::<BridgeState>().generation();
+                    let Some(payload) = forwardable_payload(&event, generation, current) else {
+                        break;
+                    };
+                    let _ = app.emit("acp-event", payload);
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::warn!(dropped = n, "acp-event 订阅滞后");
+                    // 丢帧可能吞掉 TurnCompleted → 前端 busy 卡住(P0-2)。
+                    // 回灌 QueueLagged 进同一 broadcast,下一轮被本任务转发给
+                    // 前端提示「状态可能不同步」。broadcast::send 非阻塞,无死锁。
+                    bridge.notify_queue_lagged(n);
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
 }
 
 /// 确保桥存在且 attach 在当前 transport 上,并挂好事件转发。
@@ -173,45 +247,10 @@ async fn ensure_bridge(
     )
     .map_err(|e| e.to_string())?;
 
-    // 桥事件 → Tauri 事件(前端唯一入口);发射前校验代际,
+    // 桥事件 → Tauri 事件(前端唯一入口);代际校验在 recv 返回后执行,
     // 旧桥晚到事件(断连收尾等)在替换后不再透传。
     let generation = state.next_generation();
-    let event_bridge = Arc::clone(&bridge);
-    let event_app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let mut rx = event_bridge.subscribe();
-        loop {
-            if event_app.state::<BridgeState>().generation() != generation {
-                break; // 桥已被替换:本转发任务退役
-            }
-            match rx.recv().await {
-                Ok(event) => {
-                    if let BridgeEvent::TurnCompleted { session_id, .. } = &event {
-                        // Turn-terminal linkage (permission fix 2, trigger B):
-                        // a permission request still pending when its turn ends
-                        // can never be answered. Drop it from the pending table
-                        // and report it as PermissionCancelled so the frontend
-                        // closes the dialog and clears a stuck busy flag.
-                        // The injected event is picked up by this very loop on a
-                        // later iteration, so it reaches the frontend after the
-                        // turn-terminal event (order preserved).
-                        event_bridge.expire_permissions_for_session(session_id, "turn_ended");
-                    }
-                    if let Ok(payload) = serde_json::to_value(&event) {
-                        let _ = event_app.emit("acp-event", payload);
-                    }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    tracing::warn!(dropped = n, "acp-event 订阅滞后");
-                    // 丢帧可能吞掉 TurnCompleted → 前端 busy 卡住(P0-2)。
-                    // 回灌 QueueLagged 进同一 broadcast,下一轮被本任务转发给
-                    // 前端提示「状态可能不同步」。broadcast::send 非阻塞,无死锁。
-                    event_bridge.notify_queue_lagged(n);
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    });
+    spawn_bridge_event_forwarder(app.clone(), Arc::clone(&bridge), generation, |_| {});
 
     *guard = Some(Arc::clone(&bridge));
     Ok(bridge)
@@ -236,6 +275,20 @@ pub async fn agent_stop(
     bridge: State<'_, BridgeState>,
 ) -> Result<AgentStatusInfo, String> {
     let _lifecycle = bridge.lifecycle.lock().await;
+    // 在途 prompt 硬门禁(体检 P0-2):有任一会话在跑回合时拒绝停止内核,
+    // 后台任务不能被设置页的"保存并重启"静默杀掉。先置停止门再数在途,
+    // 新 prompt 在停止门置位后会被 AcpBridge::prompt 拒绝。
+    let current = bridge.inner.lock().await.clone();
+    if let Some(b) = current {
+        b.begin_stop();
+        let in_flight = b.in_flight_prompts();
+        if in_flight > 0 {
+            b.cancel_stop();
+            return Err(format!(
+                "仍有 {in_flight} 个回合正在执行,已拒绝重启内核;请等任务完成或先停止任务"
+            ));
+        }
+    }
     bridge.inner.lock().await.take();
     let proc = agent.inner.lock().await.take();
     match proc {
@@ -288,50 +341,121 @@ struct ResolvedSessionCwd {
     fallback_to_temp: bool,
 }
 
-/// 解析会话工作目录:显式 cwd(去空白后非空)原样使用;否则生成默认工作区
-/// `<home>/Documents/QidiWork` 并 `create_dir_all`。主目录缺失或创建失败时
-/// 回退 `%TEMP%\QidiWork`(`fallback_to_temp = true`)。
+/// 校验显式/持久化 cwd 必须是**本地绝对路径**(start/resume/recover 统一入口)。
+///
+/// 拒绝:相对路径、UNC(`\\server\share`)、VerbatimUNC(`\\?\UNC\...`)、
+/// 设备命名空间(`\\.\`、`\\?\GLOBALROOT` 等)、路径中的 `..` 分量,以及
+/// 已存在的 cwd 本身是符号链接/重解析点(junction 等,防目录逃逸)。
+/// 不做存在性强制:session/new 之后由内核校验目录可访问。
+fn validate_local_absolute_cwd(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("会话工作目录为空".to_string());
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_absolute() {
+        return Err(format!("会话工作目录必须是绝对路径: {trimmed}"));
+    }
+    use std::path::Component;
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!("会话工作目录不得包含 .. 分量: {trimmed}"));
+    }
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        let prefix = path.components().next();
+        match prefix {
+            Some(Component::Prefix(p)) => match p.kind() {
+                // 仅接受本地盘符(C:\, \\?\C:\)。UNC / VerbatimUNC / 设备命名空间拒绝。
+                Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {}
+                _ => {
+                    return Err(format!(
+                        "会话工作目录必须是本地绝对路径(拒绝 UNC/设备路径): {trimmed}"
+                    ));
+                }
+            },
+            _ => {
+                return Err(format!("会话工作目录必须是带盘符的本地绝对路径: {trimmed}"));
+            }
+        }
+    }
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| is_reparse_or_symlink(&m)) {
+        return Err(format!("会话工作目录不能是符号链接或重解析点: {trimmed}"));
+    }
+    Ok(path)
+}
+
+/// 路径元数据是否指向符号链接/Windows 重解析点。
+fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+    let linked = meta.file_type().is_symlink();
+    #[cfg(windows)]
+    let linked = {
+        use std::os::windows::fs::MetadataExt;
+        linked || meta.file_attributes() & 0x400 != 0
+    };
+    linked
+}
+
+/// 解析会话工作目录:显式 cwd(去空白后非空)先经本地绝对路径校验后原样使用;
+/// 否则生成默认工作区 `<home>/Documents/QidiWork` 并 `create_dir_all`。主目录
+/// 缺失或创建失败时回退 `%TEMP%\QidiWork`(`fallback_to_temp = true`)。
 ///
 /// 内核契约(cf-shell `agent/mvp_agent/acp_agent.rs::new_session`):`session/new`
 /// 的 `cwd` 必填且**必须绝对**——`AbsPathBuf::new` 对相对/空路径报 `invalid_params`。
 /// 故这里绝不回退到 `"."`(旧代码在主目录解析失败时会这样做,会被内核拒绝)。
-fn resolve_session_cwd(explicit: Option<&str>, home: Option<&Path>) -> ResolvedSessionCwd {
+fn resolve_session_cwd(
+    explicit: Option<&str>,
+    home: Option<&Path>,
+) -> Result<ResolvedSessionCwd, String> {
     if let Some(raw) = explicit {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
-            return ResolvedSessionCwd {
-                path: PathBuf::from(trimmed),
+            return Ok(ResolvedSessionCwd {
+                path: validate_local_absolute_cwd(trimmed)?,
                 default_workspace: false,
                 fallback_to_temp: false,
-            };
+            });
         }
     }
     let temp_workspace = || std::env::temp_dir().join(DEFAULT_WORKSPACE_DIR);
     let Some(home) = home else {
         let path = temp_workspace();
         let _ = std::fs::create_dir_all(&path);
-        return ResolvedSessionCwd {
+        // 默认工作区虽然是程序生成的,仍与显式 cwd 走同一套本地绝对路径校验:
+        // 盘符/权限异常导致生成非法路径时明确失败,而不是把坏 cwd 交给内核。
+        validate_generated_cwd(&path).map_err(|e| {
+            format!("无法生成合法的默认工作区（%TEMP%\\{DEFAULT_WORKSPACE_DIR}）: {e}")
+        })?;
+        return Ok(ResolvedSessionCwd {
             path,
             default_workspace: true,
             fallback_to_temp: true,
-        };
+        });
     };
     let primary = home.join("Documents").join(DEFAULT_WORKSPACE_DIR);
-    if std::fs::create_dir_all(&primary).is_ok() {
-        return ResolvedSessionCwd {
+    if std::fs::create_dir_all(&primary).is_ok() && validate_generated_cwd(&primary).is_ok() {
+        return Ok(ResolvedSessionCwd {
             path: primary,
             default_workspace: true,
             fallback_to_temp: false,
-        };
+        });
     }
     // 主路径创建失败(权限/盘符不可用等):回退 %TEMP%\QidiWork 并报告。
     let path = temp_workspace();
     let _ = std::fs::create_dir_all(&path);
-    ResolvedSessionCwd {
+    validate_generated_cwd(&path).map_err(|e| {
+        format!("默认工作区不可用，且 %TEMP%\\{DEFAULT_WORKSPACE_DIR} 也不合法: {e}")
+    })?;
+    Ok(ResolvedSessionCwd {
         path,
         default_workspace: true,
         fallback_to_temp: true,
-    }
+    })
+}
+
+/// 校验程序生成的默认工作区路径；与显式 cwd 用同一套规则。
+fn validate_generated_cwd(path: &Path) -> Result<(), String> {
+    validate_local_absolute_cwd(&path.to_string_lossy()).map(|_| ())
 }
 
 /// `session_start` 应答:实际工作目录 + 默认工作区标记(前端据此提示用户)。
@@ -365,7 +489,7 @@ pub async fn session_start(
     let bridge = ensure_bridge(&app, &process, &bridge).await?;
     bridge.ensure_initialized().await?;
     let home = app.path().home_dir().ok().or_else(home_dir_from_env);
-    let resolved = resolve_session_cwd(cwd.as_deref(), home.as_deref());
+    let resolved = resolve_session_cwd(cwd.as_deref(), home.as_deref())?;
     if resolved.fallback_to_temp {
         tracing::warn!(
             dir = %resolved.path.display(),
@@ -397,7 +521,10 @@ pub async fn session_start(
     })
 }
 
-async fn registered_document_cwd(bridge: &BridgeState, session_id: &str) -> Result<PathBuf, String> {
+async fn registered_document_cwd(
+    bridge: &BridgeState,
+    session_id: &str,
+) -> Result<PathBuf, String> {
     let b = bridge.inner.lock().await.clone().ok_or("桥未就绪")?;
     b.sessions()
         .into_iter()
@@ -477,7 +604,9 @@ pub async fn session_models(
 ) -> Result<serde_json::Value, String> {
     let b = bridge.inner.lock().await.clone();
     match b {
-        Some(b) if b.is_running() => Ok(b.model_state(&session_id).unwrap_or(serde_json::Value::Null)),
+        Some(b) if b.is_running() => Ok(b
+            .model_state(&session_id)
+            .unwrap_or(serde_json::Value::Null)),
         _ => Err("桥未就绪(agent 未运行或已断开)".into()),
     }
 }
@@ -495,9 +624,7 @@ pub async fn session_set_model(
 ) -> Result<serde_json::Value, String> {
     let b = bridge.inner.lock().await.clone();
     match b {
-        Some(b) if b.is_running() => {
-            b.set_model(&session_id, &model_id, effort.as_deref()).await
-        }
+        Some(b) if b.is_running() => b.set_model(&session_id, &model_id, effort.as_deref()).await,
         _ => Err("桥未就绪(agent 未运行或已断开)".into()),
     }
 }
@@ -548,15 +675,22 @@ pub async fn agent_recover(
     if let Some(dir) = &data_dir {
         // T4b(审计 C15):load_sessions 读失败原样上抛——恢复失败不再删登记,
         // 读错误也不再被当空列表。损坏文件已由 load_sessions 改名留证并返回 Err。
-        for s in persist::load_sessions(dir).map_err(|e| {
-            format!("读取会话登记失败(保留登记不删): {e}")
-        })? {
-            let cwd = PathBuf::from(&s.cwd);
-            // cwd 校验(k3 M4 审计 §3):不存在/非目录的登记项跳过
-            if !cwd.is_dir() {
-                tracing::warn!(session_id = %s.session_id, cwd = %s.cwd, "持久化会话 cwd 无效,跳过");
-                continue;
-            }
+        for s in persist::load_sessions(dir)
+            .map_err(|e| format!("读取会话登记失败(保留登记不删): {e}"))?
+        {
+            // cwd 校验(k3 M4 审计 §3 + P1-4):统一本地绝对路径校验;不存在/非目录
+            // 或 UNC/设备/重解析点的登记项跳过。
+            let cwd = match validate_local_absolute_cwd(&s.cwd) {
+                Ok(p) if p.is_dir() => p,
+                Ok(_) => {
+                    tracing::warn!(session_id = %s.session_id, cwd = %s.cwd, "持久化会话 cwd 无效,跳过");
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!(session_id = %s.session_id, cwd = %s.cwd, error = %e, "持久化会话 cwd 非法,跳过");
+                    continue;
+                }
+            };
             let entry = (s.session_id, cwd, s.task);
             if !sessions.iter().any(|(id, _, _)| *id == entry.0) {
                 sessions.push(entry);
@@ -565,8 +699,23 @@ pub async fn agent_recover(
     }
 
     let process = ensure_agent(&app, &agent).await?;
-    let (new_bridge, restored, failed) =
-        reconnect(Arc::clone(&process) as Arc<dyn AgentTransport>, sessions).await?;
+    // 重连沿用用户配置的运行预算(不能退回默认 1800 秒,体检 P2)。
+    let budget_secs = app
+        .path()
+        .home_dir()
+        .ok()
+        .and_then(|home| {
+            settings::read_settings(&settings::config_path(&home))
+                .ok()
+                .map(|s| s.prompt_timeout_secs)
+        })
+        .unwrap_or(settings::DEFAULT_PROMPT_TIMEOUT_SECS);
+    let (new_bridge, restored, failed) = reconnect(
+        Arc::clone(&process) as Arc<dyn AgentTransport>,
+        sessions,
+        std::time::Duration::from_secs(budget_secs),
+    )
+    .await?;
     // T4b(审计 C15):恢复失败**不再**从磁盘移除登记——失败可能只是瞬时
     // 服务端/网络问题,下次 recover 仍可重试;仅明确永久不存在或用户删除
     // 才移除。failed 仍用于前端事件上报。
@@ -576,55 +725,19 @@ pub async fn agent_recover(
 
     // 挂事件转发(带新代际:替换后旧桥晚到事件被丢弃,k3 M3 审计 §5)。
     let generation = bridge.next_generation();
-    let event_bridge = Arc::clone(&new_bridge);
-    let event_app = app.clone();
 
     // W3 补发用克隆:转发任务在 subscribe 之后重发恢复结果——reconnect 内的
     // 原发射早于订阅建立,被 broadcast 丢弃。此处用克隆而非 move:restored 与
     // failed 仍要供返回值 restored.len() 与上面的磁盘移除循环使用。
     let restored_ids = restored.clone();
     let failed_ids = failed.clone();
-
-    tauri::async_runtime::spawn(async move {
-        let mut rx = event_bridge.subscribe();
+    spawn_bridge_event_forwarder(app.clone(), Arc::clone(&new_bridge), generation, move |b| {
         // 订阅已建立,补发恢复结果(reconnect 期间无订阅者,原发已丢;双发对前端幂等)
         for id in &restored_ids {
-            event_bridge.notify_session_restored(id);
+            b.notify_session_restored(id);
         }
         for (id, err) in &failed_ids {
-            event_bridge.notify_session_restore_failed(id, err);
-        }
-        loop {
-            if event_app.state::<BridgeState>().generation() != generation {
-                break; // 桥已被替换:本转发任务退役
-            }
-            match rx.recv().await {
-                Ok(event) => {
-                    if let BridgeEvent::TurnCompleted { session_id, .. } = &event {
-                        // Turn-terminal linkage (permission fix 2, trigger B):
-                        // a permission request still pending when its turn ends
-                        // can never be answered. Drop it from the pending table
-                        // and report it as PermissionCancelled so the frontend
-                        // closes the dialog and clears a stuck busy flag.
-                        // The injected event is picked up by this very loop on a
-                        // later iteration, so it reaches the frontend after the
-                        // turn-terminal event (order preserved).
-                        event_bridge.expire_permissions_for_session(session_id, "turn_ended");
-                    }
-                    if let Ok(payload) = serde_json::to_value(&event) {
-                        let _ = event_app.emit("acp-event", payload);
-                    }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    // 展示流有损(k3 审计 W3):丢帧最坏导致前端少一条
-                    // TurnUsage/TurnCompleted,后者会让 busy 卡住——记日志
-                    // 便于与"任务卡住"类用户报告对账
-                    tracing::warn!(dropped = n, "recover 桥 acp-event 订阅滞后");
-                    // 同 ensure_bridge:回灌 QueueLagged 提示前端状态可能不同步
-                    event_bridge.notify_queue_lagged(n);
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            }
+            b.notify_session_restore_failed(id, err);
         }
     });
 
@@ -795,11 +908,7 @@ pub async fn settings_set_prompt_timeout(
 /// 历史会话清单(侧栏「历史会话」)。
 #[tauri::command]
 pub async fn sessions_history(app: AppHandle) -> Result<Vec<PersistedSession>, String> {
-    let dir = app
-        .path()
-        .app_data_dir()
-        .ok()
-        .ok_or("无法解析数据目录")?;
+    let dir = app.path().app_data_dir().ok().ok_or("无法解析数据目录")?;
     persist::load_sessions(&dir).map_err(|e| format!("读取会话登记失败: {e}"))
 }
 
@@ -812,11 +921,7 @@ pub async fn session_set_title(
     title: String,
 ) -> Result<(), String> {
     let _lifecycle = bridge.lifecycle.lock().await;
-    let dir = app
-        .path()
-        .app_data_dir()
-        .ok()
-        .ok_or("无法解析数据目录")?;
+    let dir = app.path().app_data_dir().ok().ok_or("无法解析数据目录")?;
     persist::set_title(&dir, &session_id, &title).map_err(|e| format!("标题记录失败: {e}"))
 }
 
@@ -831,17 +936,13 @@ pub async fn session_resume(
     session_id: String,
 ) -> Result<(), String> {
     let _lifecycle = bridge.lifecycle.lock().await;
-    let dir = app
-        .path()
-        .app_data_dir()
-        .ok()
-        .ok_or("无法解析数据目录")?;
+    let dir = app.path().app_data_dir().ok().ok_or("无法解析数据目录")?;
     let s = persist::load_sessions(&dir)
         .map_err(|e| format!("读取会话登记失败: {e}"))?
         .into_iter()
         .find(|s| s.session_id == session_id)
         .ok_or("会话未登记")?;
-    let cwd = PathBuf::from(&s.cwd);
+    let cwd = validate_local_absolute_cwd(&s.cwd)?;
     if !cwd.is_dir() {
         return Err(format!("会话工作目录已失效: {}", s.cwd));
     }
@@ -922,37 +1023,16 @@ pub async fn sessions_clear(
     Ok(report)
 }
 
-/// 删除任务工作区(含目录内全部产物文件,不可恢复)。校验链:
-/// task 名合法(拒绝分隔符/点路径/盘符)→ canonicalize 后必须严格落在
-/// workspaces 根内(含拒绝根本身,防 task="." 删光整个根,k3 审计 P1)。
+/// 删除任务工作区(含目录内全部产物文件,不可恢复)。校验链统一走
+/// [`office::checked_task_dir`]:task 名合法 → 目录不是链接/junction →
+/// canonicalize 后必须是 workspaces 根的**直接子目录**(等值/越界都拒绝,
+/// 防 task="." 删光整个根,k3 审计 P1)。
 #[tauri::command]
 pub async fn office_delete_workspace(app: AppHandle, task: String) -> Result<(), String> {
-    if task.contains(['/', '\\', ':'])
-        || task == ".."
-        || task == "."
-        || task.trim().is_empty()
-    {
-        return Err(format!("非法 task 名: {task}"));
-    }
     let home = app.path().home_dir().ok().ok_or("无法解析主目录")?;
     let root = office::workspaces_root(&home);
-    let dir = root.join(&task);
-    if !dir.is_dir() {
-        return Err(format!("工作区不存在: {task}"));
-    }
-    let canonical = dunce::canonicalize(&dir).map_err(|e| format!("路径解析失败: {e}"))?;
-    let canonical_root = dunce::canonicalize(&root).unwrap_or_else(|_| root.clone());
-    // 等值排除:canonical == 根本身时 starts_with 也为 true,必须单独拒绝
-    if canonical == canonical_root {
-        return Err("非法:目标就是工作区根目录本身".to_string());
-    }
-    if !canonical.starts_with(&canonical_root) {
-        return Err(format!(
-            "路径越界:{} 不在 {} 内",
-            canonical.display(),
-            canonical_root.display()
-        ));
-    }
+    let canonical =
+        office::checked_task_dir(&root, &task)?.ok_or_else(|| format!("工作区不存在: {task}"))?;
     std::fs::remove_dir_all(&canonical).map_err(|e| format!("删除失败: {e}"))
 }
 
@@ -964,18 +1044,28 @@ pub async fn office_artifacts(app: AppHandle, task: String) -> Result<Vec<Artifa
     office::visible_artifacts(&office::workspaces_root(&home), &task)
 }
 
-/// 用系统默认程序打开产物。签名是 (task, name) 而非裸路径(k3 P1a
-/// 审计 P1):服务端重读 manifest,仅放行**已登记**的产物路径,
-/// 再过扩展名白名单 + 本地盘符约束(根约束已放宽,见 open_allowed)。
+/// 用系统默认程序打开产物。签名是 `task + 完整产物引用(path+registered_at)`,
+/// 旧前端只传 `name` 时**仅唯一匹配**放行(体检 P0-3):服务端重读 manifest,
+/// 仅放行**已登记**的产物路径,再过扩展名白名单 + 本地盘符约束。
 #[tauri::command]
-pub async fn office_open(app: AppHandle, task: String, name: String) -> Result<(), String> {
+pub async fn office_open(
+    app: AppHandle,
+    task: String,
+    path: Option<String>,
+    registered_at: Option<f64>,
+    name: Option<String>,
+) -> Result<(), String> {
     let home = app.path().home_dir().ok().ok_or("无法解析主目录")?;
     let root = office::workspaces_root(&home);
-    let manifest = office::read_manifest(&root, &task)?;
-    let card = manifest
-        .iter()
-        .find(|c| c.name == name)
-        .ok_or_else(|| format!("产物 {name} 未登记于任务 {task}"))?;
+    let card = office::locate_artifact(
+        &root,
+        &task,
+        &office::ArtifactLocator {
+            path,
+            registered_at,
+            name,
+        },
+    )?;
     let canonical = office::open_allowed(&card.path)?;
     // 系统打开失败必须上抛,前端才能提示(不再静默 fire-and-forget)。
     office::open_in_system(&canonical)
@@ -986,10 +1076,21 @@ pub async fn office_open(app: AppHandle, task: String, name: String) -> Result<(
 pub async fn office_remove_artifact(
     app: AppHandle,
     task: String,
-    name: String,
+    path: Option<String>,
+    registered_at: Option<f64>,
+    name: Option<String>,
 ) -> Result<(), String> {
     let home = app.path().home_dir().ok().ok_or("无法解析主目录")?;
-    office::remove_artifact(&office::workspaces_root(&home), &task, &name, false)
+    office::remove_artifact(
+        &office::workspaces_root(&home),
+        &task,
+        &office::ArtifactLocator {
+            path,
+            registered_at,
+            name,
+        },
+        false,
+    )
 }
 
 /// 删除已登记产物：先写 sidecar 隐藏登记，再删除实际文件。
@@ -997,10 +1098,21 @@ pub async fn office_remove_artifact(
 pub async fn office_delete_artifact(
     app: AppHandle,
     task: String,
-    name: String,
+    path: Option<String>,
+    registered_at: Option<f64>,
+    name: Option<String>,
 ) -> Result<(), String> {
     let home = app.path().home_dir().ok().ok_or("无法解析主目录")?;
-    office::remove_artifact(&office::workspaces_root(&home), &task, &name, true)
+    office::remove_artifact(
+        &office::workspaces_root(&home),
+        &task,
+        &office::ArtifactLocator {
+            path,
+            registered_at,
+            name,
+        },
+        true,
+    )
 }
 
 /// 在系统文件管理器中定位已登记产物。
@@ -1008,11 +1120,21 @@ pub async fn office_delete_artifact(
 pub async fn office_reveal_artifact(
     app: AppHandle,
     task: String,
-    name: String,
+    path: Option<String>,
+    registered_at: Option<f64>,
+    name: Option<String>,
 ) -> Result<(), String> {
     let home = app.path().home_dir().ok().ok_or("无法解析主目录")?;
     let root = office::workspaces_root(&home);
-    let canonical = office::reveal_artifact_path(&root, &task, &name)?;
+    let canonical = office::reveal_artifact_path(
+        &root,
+        &task,
+        &office::ArtifactLocator {
+            path,
+            registered_at,
+            name,
+        },
+    )?;
     office::reveal_in_system(&canonical)
 }
 
@@ -1029,18 +1151,28 @@ const PREVIEW_MAX_BYTES: u64 = 32 * 1024 * 1024;
 pub async fn office_read_file(
     app: AppHandle,
     task: String,
-    name: String,
+    path: Option<String>,
+    registered_at: Option<f64>,
+    name: Option<String>,
     max_bytes: Option<u64>,
 ) -> Result<String, String> {
     let home = app.path().home_dir().ok().ok_or("无法解析主目录")?;
     let root = office::workspaces_root(&home);
-    let manifest = office::read_manifest(&root, &task)?;
-    let card = manifest
-        .iter()
-        .find(|c| c.name == name)
-        .ok_or_else(|| format!("产物 {name} 未登记于任务 {task}"))?;
+    // 与 office_open 同一套定位/校验链:同名产物必须靠完整引用消歧,
+    // 否则预览会读到另一份同名文件(体检 P0-3)。
+    let card = office::locate_artifact(
+        &root,
+        &task,
+        &office::ArtifactLocator {
+            path,
+            registered_at,
+            name,
+        },
+    )?;
     let canonical = office::open_allowed_for_read(&card.path)?;
-    let limit = max_bytes.unwrap_or(PREVIEW_MAX_BYTES).min(PREVIEW_MAX_BYTES);
+    let limit = max_bytes
+        .unwrap_or(PREVIEW_MAX_BYTES)
+        .min(PREVIEW_MAX_BYTES);
     // 32MB 级读入 + base64 编码是重阻塞活,移到阻塞线程池执行,
     // 避免拖慢同进程的其他 IPC 命令(W6,step 交叉审计遗留项)。
     tauri::async_runtime::spawn_blocking(move || {
@@ -1101,14 +1233,17 @@ mod tests {
     #[test]
     fn default_cwd_creates_documents_workspace_and_returns_path() {
         let home = unique_temp("home");
-        let resolved = resolve_session_cwd(None, Some(&home));
+        let resolved = resolve_session_cwd(None, Some(&home)).unwrap();
         assert!(resolved.default_workspace, "cwd=None 应判定为默认工作区");
         assert!(!resolved.fallback_to_temp, "正常主目录不应回退 TEMP");
         assert_eq!(
             resolved.path,
             home.join("Documents").join(DEFAULT_WORKSPACE_DIR)
         );
-        assert!(resolved.path.is_dir(), "默认工作区目录应被 create_dir_all 创建");
+        assert!(
+            resolved.path.is_dir(),
+            "默认工作区目录应被 create_dir_all 创建"
+        );
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -1116,7 +1251,7 @@ mod tests {
     #[test]
     fn blank_cwd_treated_as_default_workspace() {
         let home = unique_temp("home-blank");
-        let resolved = resolve_session_cwd(Some("   "), Some(&home));
+        let resolved = resolve_session_cwd(Some("   "), Some(&home)).unwrap();
         assert!(resolved.default_workspace);
         assert!(!resolved.fallback_to_temp);
         assert_eq!(
@@ -1131,22 +1266,86 @@ mod tests {
     #[test]
     fn explicit_cwd_used_verbatim_and_not_marked_default() {
         let home = unique_temp("home-explicit");
-        let resolved = resolve_session_cwd(Some("  C:\\proj\\x  "), Some(&home));
+        let raw = if cfg!(windows) {
+            "  C:\\proj\\x  "
+        } else {
+            "  /proj/x  "
+        };
+        let expected = if cfg!(windows) {
+            "C:\\proj\\x"
+        } else {
+            "/proj/x"
+        };
+        let resolved = resolve_session_cwd(Some(raw), Some(&home)).unwrap();
         assert!(!resolved.default_workspace);
         assert!(!resolved.fallback_to_temp);
-        assert_eq!(resolved.path, PathBuf::from("C:\\proj\\x"));
+        assert_eq!(resolved.path, PathBuf::from(expected));
+    }
+
+    /// P1-4:显式 cwd 的本地绝对路径边界(start/resume/recover 同一校验函数)。
+    #[test]
+    fn explicit_cwd_rejects_unc_device_and_parent_components() {
+        for bad in [
+            "relative/dir",
+            ".",
+            "..",
+            "/a/../b",
+            r"C:\a\..\b",
+            r"\\server\share",
+            r"\\?\UNC\server\share",
+            r"\\.\C:\Windows",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1",
+        ] {
+            assert!(
+                validate_local_absolute_cwd(bad).is_err(),
+                "应拒绝非本地绝对路径: {bad}"
+            );
+        }
+        let ok = if cfg!(windows) {
+            r"C:\proj\x"
+        } else {
+            "/proj/x"
+        };
+        assert!(validate_local_absolute_cwd(ok).is_ok());
     }
 
     /// 无主目录 → 回退 `%TEMP%\QidiWork`,并置 fallback_to_temp 供前端报告。
     #[test]
     fn missing_home_falls_back_to_temp_workspace() {
-        let resolved = resolve_session_cwd(None, None);
+        let resolved = resolve_session_cwd(None, None).unwrap();
         assert!(resolved.default_workspace);
         assert!(resolved.fallback_to_temp, "无主目录应回退 TEMP");
         assert_eq!(
             resolved.path,
             std::env::temp_dir().join(DEFAULT_WORKSPACE_DIR)
         );
+    }
+
+    /// 程序生成的默认工作区也必须通过本地绝对路径校验（与显式 cwd 同一规则）：
+    /// 合法绝对目录放行，相对/非法路径明确失败，不把坏 cwd 交给内核。
+    #[test]
+    fn generated_default_cwd_is_validated() {
+        assert!(
+            validate_generated_cwd(&std::env::temp_dir()).is_ok(),
+            "TEMP 是合法本地绝对路径"
+        );
+        assert!(
+            validate_generated_cwd(Path::new("relative/QidiWork")).is_err(),
+            "相对目录必须被拒绝"
+        );
+    }
+
+    /// 正常默认工作区生成后同样能通过最终校验（回归：不能只对显式 cwd 校验）。
+    #[test]
+    fn default_workspace_path_passes_local_absolute_validation() {
+        let home = unique_temp("home-validate");
+        let resolved = resolve_session_cwd(None, Some(&home)).unwrap();
+        let text = resolved.path.to_string_lossy().to_string();
+        assert!(
+            validate_local_absolute_cwd(&text).is_ok(),
+            "默认工作区必须是合法本地绝对路径: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// 环境变量兜底契约:解析出的主目录(若有)必须是绝对路径——
@@ -1156,6 +1355,33 @@ mod tests {
         if let Some(home) = home_dir_from_env() {
             assert!(home.is_absolute(), "主目录应为绝对路径: {home:?}");
         }
+    }
+
+    /// P1-3:代际门在事件已从 recv 取出后才判定,旧代际必须被丢弃。
+    #[test]
+    fn stale_bridge_generation_is_not_forwarded() {
+        let event = BridgeEvent::TurnCompleted {
+            session_id: "sess-1".to_string(),
+            stop_reason: "end_turn".to_string(),
+        };
+        assert!(event_generation_is_current(2, 2));
+        assert!(!event_generation_is_current(3, 2));
+        assert!(
+            forwardable_payload(&event, 2, 3).is_none(),
+            "旧桥事件不得生成前端 payload"
+        );
+        let payload = forwardable_payload(&event, 3, 3).expect("当前代际应转发");
+        assert_eq!(payload["type"], "turn_completed");
+        assert_eq!(payload["generation"], 3, "事件必须携带桥代际");
+    }
+
+    #[test]
+    fn bridge_generation_is_monotonic() {
+        let state = BridgeState::default();
+        let a = state.next_generation();
+        let b = state.next_generation();
+        assert!(b > a);
+        assert_eq!(state.generation(), b);
     }
 }
 
@@ -1205,14 +1431,14 @@ pub async fn bid_export_docx(
 
 /// 标书产物结构校验:样式/页面/模板残留(不查业务计数)
 #[tauri::command]
-pub async fn bid_check_docx(path: String) -> Result<crate::office::bid::verify::VerifyReport, String> {
+pub async fn bid_check_docx(
+    path: String,
+) -> Result<crate::office::bid::verify::VerifyReport, String> {
     let p = path;
-    tauri::async_runtime::spawn_blocking(move || {
-        office::bid::verify::verify(Path::new(&p), None)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || office::bid::verify::verify(Path::new(&p), None))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 /// Markdown → docx 导出(P1-3 前端「导出标书」弹窗)。
 ///
@@ -1242,7 +1468,8 @@ pub async fn bid_export_md(
     let (title, chapters) =
         office::bid::markdown::parse_markdown_with(&src, &base_dir, number.unwrap_or(true))
             .map_err(|e| e.to_string())?;
-    let tpl = office::bid::paths::resolve_template_path(&app, office::bid::paths::DEFAULT_STYLE_ID)?;
+    let tpl =
+        office::bid::paths::resolve_template_path(&app, office::bid::paths::DEFAULT_STYLE_ID)?;
     let out = PathBuf::from(&out_path);
     let out_display = out.display().to_string();
     if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -1296,8 +1523,7 @@ pub async fn bid_health_report(project_dir: String) -> Result<BidHealthResult, S
     tauri::async_runtime::spawn_blocking(move || {
         let report = office::bid::audit::analyze(&dir)?;
         let markdown = office::bid::audit::render_markdown(&report);
-        let path = dir.join(office::bid::audit::DEFAULT_REPORT_FILE);
-        std::fs::write(&path, &markdown)?;
+        let path = office::bid::audit::write_report_atomic(&dir, &markdown)?;
         Ok::<_, crate::office::bid::BidError>(BidHealthResult {
             report,
             report_path: path.display().to_string(),
@@ -1331,6 +1557,25 @@ pub async fn bid_health_authorize(
     }
     let dir = PathBuf::from(project_dir);
     tauri::async_runtime::spawn_blocking(move || {
+        // 授权前用当前磁盘状态复核:该资料必须真的处于"待授权"。
+        // 前端可能拿的是旧报告(切换过项目目录),后端不能信任它(体检 P0-4)。
+        let report = office::bid::audit::analyze(&dir)?;
+        let row = report
+            .materials
+            .items
+            .iter()
+            .find(|m| m.id == material_id)
+            .ok_or_else(|| {
+                crate::office::bid::BidError::new(format!(
+                    "本次体检未发现资料 {material_id} 的引用,请重新体检后再授权"
+                ))
+            })?;
+        if row.status != "pending_authorization" {
+            return Err(crate::office::bid::BidError::new(format!(
+                "资料 {material_id} 当前状态为 {}，无需授权",
+                row.status
+            )));
+        }
         office::bid::audit::authorize_material(
             &dir,
             &material_id,
@@ -1338,6 +1583,48 @@ pub async fn bid_health_authorize(
             &scope,
             expires_at,
         )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+/// 撤销一次跨项目资料复用授权；向 `bid.authorizations.json` 追加撤销记录。
+///
+/// 与授权同理，后端按磁盘当前状态复核该资料**当前确实处于已授权**，
+/// 不信任前端旧报告；撤销后由调用方刷新体检报告。
+#[tauri::command]
+pub async fn bid_health_revoke_authorization(
+    project_dir: String,
+    material_id: String,
+    revoked_by: Option<String>,
+) -> Result<(), String> {
+    if project_dir.trim().is_empty() {
+        return Err("项目目录为空".to_string());
+    }
+    if material_id.trim().is_empty() {
+        return Err("资料编号为空".to_string());
+    }
+    let dir = PathBuf::from(project_dir);
+    tauri::async_runtime::spawn_blocking(move || {
+        let report = office::bid::audit::analyze(&dir)?;
+        let row = report
+            .materials
+            .items
+            .iter()
+            .find(|m| m.id == material_id)
+            .ok_or_else(|| {
+                crate::office::bid::BidError::new(format!(
+                    "本次体检未发现资料 {material_id} 的引用，请重新体检后再撤销"
+                ))
+            })?;
+        if row.status != "authorized" {
+            return Err(crate::office::bid::BidError::new(format!(
+                "资料 {material_id} 当前状态为 {}，没有可撤销的授权",
+                row.status
+            )));
+        }
+        office::bid::audit::revoke_authorization(&dir, &material_id, revoked_by.as_deref())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1370,6 +1657,20 @@ pub async fn download_gui_update(
     };
     registry.record(&update.path, record)?;
     Ok(update)
+}
+
+/// 打开**固定的**官方发布页(不接受前端传入的 URL)。
+///
+/// 更新失败时的回退入口:旧实现把清单里的原始 URL 直接交系统 opener,
+/// 被篡改的清单可以返回 `file:`/自定义协议/任意站点,绕过应用内 SHA-256、
+/// Ed25519 与登记簿校验(体检 P0-5)。这里把"打开哪个地址"钉死在 Rust 常量,
+/// 前端只负责触发。
+#[tauri::command]
+pub async fn open_release_page(app: AppHandle) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt as _;
+    app.opener()
+        .open_url(crate::updater::RELEASE_PAGE_URL, None::<&str>)
+        .map_err(|e| format!("打开发布页失败: {e}"))
 }
 
 /// 运行已下载的安装程序(fail-closed 链)。

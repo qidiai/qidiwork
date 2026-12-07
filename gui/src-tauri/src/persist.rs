@@ -176,10 +176,7 @@ pub fn remove_session(dir: &Path, session_id: &str) -> std::io::Result<()> {
 /// agent 侧 ~/.qidi/sessions 的对话内容不受影响。
 ///
 /// 返回实际被清空的会话 ID 列表(调用方据此清理桥内状态)与提示信息。
-pub fn clear_sessions(
-    dir: &Path,
-    archive: bool,
-) -> Result<(Vec<String>, String), std::io::Error> {
+pub fn clear_sessions(dir: &Path, archive: bool) -> Result<(Vec<String>, String), std::io::Error> {
     let _lock = SessionsLock::acquire(dir)?;
     let path = dir.join("sessions.json");
     if !path.exists() {
@@ -251,10 +248,7 @@ pub fn delete_session_with_archive(
             .map(|d| d.as_millis())
             .unwrap_or(0);
         let path = dir.join(format!("sessions-archive-{stamp}.json"));
-        let mut archived_list: Vec<PersistedSession> = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
+        let mut archived_list = load_archive_for_append(&path);
         archived_list.push(removed.clone());
         let json = serde_json::to_string_pretty(&archived_list)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -262,6 +256,44 @@ pub fn delete_session_with_archive(
     }
     save_sessions_unlocked(dir, &list)?;
     Ok(removed)
+}
+
+/// 读取已有归档以便追加。归档损坏时**改名留证**再重建,而不是静默覆盖:
+/// 直接 `unwrap_or_default()` 会把上一份归档(可能是唯一的删除留档)抹掉
+/// (体检 P2)。改名目标按毫秒 + pid 唯一,失败只记日志、不阻断删除流程。
+fn load_archive_for_append(path: &Path) -> Vec<PersistedSession> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(_) => return Vec::new(), // 不存在/不可读:从空归档开始
+    };
+    match serde_json::from_str::<Vec<PersistedSession>>(&raw) {
+        Ok(list) => list,
+        Err(e) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %e,
+                "会话归档损坏,改名留证后重建"
+            );
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let parent = path.parent().unwrap_or_else(|| Path::new("."));
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let evidence = parent.join(format!("{name}.corrupt-{stamp}-{}", std::process::id()));
+            if let Err(rename_err) = std::fs::rename(path, &evidence) {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %rename_err,
+                    "归档损坏留证失败(继续以空归档写入)"
+                );
+            }
+            Vec::new()
+        }
+    }
 }
 
 /// 便于测试:使用调用方给定的目录。
@@ -364,7 +396,11 @@ mod tests {
         std::fs::write(dir.join("sessions.json"), "not json").unwrap();
         // 损坏必须返回 Err(审计 C15:不再当空列表)
         let err = load_sessions(&dir).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "损坏返回 InvalidData");
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::InvalidData,
+            "损坏返回 InvalidData"
+        );
         assert!(
             dir.read_dir().unwrap().filter_map(|e| e.ok()).any(|e| e
                 .file_name()
@@ -414,7 +450,11 @@ mod tests {
             .read_dir()
             .unwrap()
             .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().starts_with("sessions-archive-"))
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("sessions-archive-")
+            })
             .collect();
         assert_eq!(archived.len(), 1, "归档文件存在");
         // 再清一次:没有可清的,提示但不报错,清空列表为空
@@ -497,7 +537,11 @@ mod tests {
             .read_dir()
             .unwrap()
             .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().starts_with("sessions-archive-"))
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("sessions-archive-")
+            })
             .collect();
         assert_eq!(archived.len(), 1, "归档文件存在");
         assert_no_tmp_residue(&dir);
@@ -508,6 +552,39 @@ mod tests {
                 .kind(),
             std::io::ErrorKind::NotFound
         );
+    }
+
+    /// 归档损坏:追加前必须把损坏文件改名留证,不能用空数组静默覆盖
+    /// (否则上一份删除留档凭空消失,体检 P2)。
+    #[test]
+    fn corrupt_archive_is_preserved_before_append() {
+        let dir = fresh_dir("archive-corrupt");
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("sessions-archive-123.json");
+        std::fs::write(&archive, b"{not json").unwrap();
+
+        let loaded = load_archive_for_append(&archive);
+        assert!(loaded.is_empty(), "损坏归档按空归档继续");
+        assert!(!archive.exists(), "损坏归档必须改名,不能原地覆盖");
+        let evidence: Vec<_> = dir
+            .read_dir()
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+            .collect();
+        assert_eq!(evidence.len(), 1, "损坏留证文件应存在");
+        assert_eq!(
+            std::fs::read(evidence[0].path()).unwrap(),
+            b"{not json",
+            "留证内容必须是原始损坏内容"
+        );
+        // 正常归档按原数组追加
+        let good = dir.join("sessions-archive-456.json");
+        std::fs::write(&good, r#"[{"session_id":"keep","cwd":"C:\\ws"}]"#).unwrap();
+        let list = load_archive_for_append(&good);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].session_id, "keep");
+        assert!(good.exists(), "有效归档不得被改名");
     }
 
     /// 同进程并发写入(多线程)只验证 GUI 内锁(审计 C15 注):并发 upsert

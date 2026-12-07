@@ -2,7 +2,7 @@
 import { computed, onMounted, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { beginSessionResume, cancelSessionResume, deleteSession, pushSystem, rememberSessionBinding, rememberSessionCwd, sendTask, startSession, switchSession, useAgentState, type SessionListItem } from "../composables/useAgent";
+import { beginSessionResume, cancelSessionResume, deleteSession, pushSystem, rememberSessionBinding, rememberSessionCwd, resetSessionsAfterClear, sendTask, startSession, switchSession, useAgentState, type SessionListItem } from "../composables/useAgent";
 import { deleteWorkspace, initOffice, switchTask, useOfficeState } from "../composables/useOffice";
 import { initSkills, installSkillsPackage, isOfficeSkill, useSkills, type SkillInfo } from "../composables/useSkills";
 import { closeAllPreviews } from "../composables/usePreview";
@@ -174,6 +174,9 @@ async function clearHistory(): Promise<void> {
   window.clearTimeout(clearTimer);
   try {
     pushSystem(await invoke<string>("sessions_clear", { archive: true }));
+    // 后端已清空登记:前端桶/队列/权限必须一起清(体检 P2),否则旧会话仍可发消息。
+    resetSessionsAfterClear();
+    closeAllPreviews();
     await loadHistory();
   } catch (e) {
     pushSystem(`清空失败:${String(e)}`);
@@ -281,7 +284,12 @@ async function doDeleteSession(id: string): Promise<void> {
 }
 
 onMounted(async () => {
-  await initOffice();
+  // 办公工作区初始化失败不得阻断技能列表/历史会话(可重试,不毒化)。
+  try {
+    await initOffice();
+  } catch (e) {
+    pushSystem(`办公工作区初始化失败:${String(e)}`);
+  }
   try {
     await initSkills();
   } catch (e) {

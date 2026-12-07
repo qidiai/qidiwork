@@ -88,6 +88,11 @@ interface AcpEvent {
   session_id?: string;
   update?: { sessionUpdate?: string; content?: { text?: string }; toolCallId?: string; title?: string; status?: string; [k: string]: unknown };
   request_id?: number;
+  /**
+   * 桥实例代次(permission_request / permission_cancelled 携带)。
+   * 重连会产生新桥;旧实例的迟到权限事件必须按代次丢弃(体检 P1-1)。
+   */
+  generation?: number;
   tool_call?: { title?: string };
   /** 桥原样透传的 ACP `PermissionOption`,键为 camelCase `optionId`。 */
   options?: { optionId: string; name: string; kind?: string }[];
@@ -291,6 +296,15 @@ const permissionQueue = ref<PermissionState[]>([]);
 const deletingSessionIds = ref<Set<string>>(new Set());
 const removedSessionIds = ref<Set<string>>(new Set());
 
+/** 已见过的桥实例代次(只增不减):旧桥的迟到事件一律丢弃。 */
+let bridgeGeneration = 0;
+
+/** 是否存在任一会话在跑回合(含后台会话)。设置页重启内核的门禁必须
+ * 看全部 bucket,只看当前会话会误杀后台任务(体检 P0-2)。 */
+function anyBucketBusy(): boolean {
+  return Object.values(buckets.value).some((b) => b.busy);
+}
+
 /** 同 id 删除去重:在途即复用同一 promise,绝不重复请求后端。 */
 const deleteInFlight = new Map<string, Promise<string>>();
 
@@ -365,9 +379,25 @@ function pushPermissionNotice(sessionId: string, text: string): void {
   else if (!sessionId || sessionId === activeId.value) pushSystem(text);
 }
 
+/**
+ * 当前流式 assistant 消息:**跳过系统提示**往前找。
+ *
+ * 流式回合中途可能插入系统消息(权限失效通知/错误提示等);若按"最后一条"
+ * 判断,后续 chunk 会另起一条 assistant 消息,把一次回复拆成两段(体检 P2)。
+ * 用户消息/已完成回复仍然阻断:它们意味着新回合,不能续写。
+ */
+function activeAssistantMessage(bucket: SessionBucket) {
+  for (let i = bucket.messages.length - 1; i >= 0; i--) {
+    const message = bucket.messages[i]!;
+    if (message.role === "system") continue;
+    return message.role === "assistant" && !message.done ? message : null;
+  }
+  return null;
+}
+
 function pushAssistantChunk(bucket: SessionBucket, text: string) {
-  const last = bucket.messages[bucket.messages.length - 1];
-  if (last && last.role === "assistant" && !last.done) {
+  const last = activeAssistantMessage(bucket);
+  if (last) {
     last.content += text;
   } else {
     bucket.messages.push({
@@ -383,8 +413,8 @@ function pushAssistantChunk(bucket: SessionBucket, text: string) {
 
 /** 思考过程流式累积(agent_thought_chunk)。 */
 function pushThoughtChunk(bucket: SessionBucket, text: string): void {
-  const last = bucket.messages[bucket.messages.length - 1];
-  if (last && last.role === "assistant" && !last.done) {
+  const last = activeAssistantMessage(bucket);
+  if (last) {
     last.thought = (last.thought ?? "") + text;
   } else {
     bucket.messages.push({
@@ -398,9 +428,20 @@ function pushThoughtChunk(bucket: SessionBucket, text: string): void {
   }
 }
 
+/** 最近一条 assistant 消息(跳过系统提示);工具调用沿用原归属语义(含已完成)。 */
+function lastAssistantMessage(bucket: SessionBucket) {
+  for (let i = bucket.messages.length - 1; i >= 0; i--) {
+    const message = bucket.messages[i]!;
+    if (message.role === "system") continue;
+    return message.role === "assistant" ? message : null;
+  }
+  return null;
+}
+
 function upsertToolCall(bucket: SessionBucket, update: NonNullable<AcpEvent["update"]>) {
-  const last = bucket.messages[bucket.messages.length - 1];
-  if (!last || last.role !== "assistant") return;
+  // 流中间的 system 提示不能导致工具调用更新丢失
+  const last = lastAssistantMessage(bucket);
+  if (!last) return;
   const id = String(update.toolCallId ?? update.title ?? "tool");
   const title = String(update.title ?? "工具调用");
   const status = String(update.status ?? "pending");
@@ -677,6 +718,13 @@ export function replayNeedsConfirm(): boolean {
 async function onAcpEvent(ev: AcpEvent) {
   // 已删除会话的迟到事件(恢复/权限/模型/费用/错误/回放)一律丢弃,防止复活。
   if (ev.session_id && removedSessionIds.value.has(ev.session_id)) return;
+  // 桥代次隔离(体检 P1-1/P1-3):重连后旧桥实例的迟到事件一律丢弃。
+  // 后端转发任务在 await 返回后、处理/发射前校验代次,并在每条事件上附带
+  // 代次;这里再做一层单调水位防御,更小的即陈旧。
+  if (typeof ev.generation === "number") {
+    if (ev.generation < bridgeGeneration) return;
+    bridgeGeneration = ev.generation;
+  }
   switch (ev.type) {
     case "session_update": {
       // 事件按 session_id 入桶:后台会话的流式更新持续累积,切回可见
@@ -710,21 +758,16 @@ async function onAcpEvent(ev: AcpEvent) {
     }
     case "permission_cancelled": {
       // 权限失效上行:桥重启(agent 退出)/回合终止/超时后旧条目已无法应答,本地必须清掉(否则僵尸对话框)。
-      // 带 request_id(超时)→ 只移除那一条:回合还在跑,同类请求仍可应答,busy 不能清;
-      // 不带(bridge_restart | turn_ended)→ 整会话失效,清空队列并在该会话仍 busy 时一并解除
-      // (回合终止事件可能已被 queue_lagged 丢弃)。
+      // 带 request_id(超时)→ 只移除那一条;
+      // 不带(bridge_restart | turn_ended)→ 整会话权限失效。
+      // **不得在这里解除 busy/flushing**(体检 P1-1):回合的结束必须由
+      // TurnCompleted 统一收尾,否则 permission_cancelled 先到会把「立即插入」
+      // 队列在 cancelled 完成事件到达前清空,排队消息凭空消失。
       const sid = ev.session_id ?? "";
       const rid = ev.request_id;
       permissionQueue.value = permissionQueue.value.filter((p) =>
         rid === undefined ? p.sessionId !== sid : !(p.sessionId === sid && p.requestId === rid)
       );
-      if (rid === undefined) {
-        const bucket = bucketOf(sid);
-        if (bucket?.busy) {
-          bucket.busy = false;
-          bucket.flushing = false;
-        }
-      }
       // 删除中/已删除不提示:失效是删除的预期结果,不能把错误写进当前视图
       pushPermissionNotice(sid, `权限已失效：${ev.reason ?? "unknown"}`);
       break;
@@ -974,13 +1017,38 @@ export async function initAgent(): Promise<void> {
   if (listenersBound) return;
   listenersBound = true;
   const unlisteners: UnlistenFn[] = [];
-  unlisteners.push(await listen<AcpEvent>("acp-event", (e) => onAcpEvent(e.payload)));
-  unlisteners.push(
-    await listen<{ code: number | null }>("agent-exit", () => {
-      // 进程级退出由 acp-event/disconnected 表达;此处仅兜底标记
-      connected.value = false;
-    }),
-  );
+  try {
+    // 启动早期 IPC 可能尚未就绪:绑定失败按短退避重试(体检 P2)。
+    // 已绑定的监听在重试前先解绑,避免重复订阅把事件投递两次。
+    for (let attempt = 1; ; attempt++) {
+      try {
+        unlisteners.push(
+          await listen<AcpEvent>("acp-event", (e) => onAcpEvent(e.payload)),
+        );
+        unlisteners.push(
+          await listen<{ code: number | null }>("agent-exit", () => {
+            // 进程级退出由 acp-event/disconnected 表达;此处仅兜底标记
+            connected.value = false;
+          }),
+        );
+        break;
+      } catch (e) {
+        for (const unlisten of unlisteners.splice(0)) {
+          try {
+            unlisten();
+          } catch {
+            /* 已失效的句柄忽略 */
+          }
+        }
+        if (attempt >= 3) throw e;
+        await new Promise((resolve) => setTimeout(resolve, 200 * attempt));
+      }
+    }
+  } catch (e) {
+    // 彻底失败必须复位,否则一次瞬时故障会让事件通道永久缺失、无法重试。
+    listenersBound = false;
+    throw e;
+  }
   void unlisteners; // 监听与应用同生命周期,无需解绑
   void initNotifyPermission(); // 失焦系统提醒的权限,启动时请求一次
 }
@@ -1201,6 +1269,27 @@ function forgetSessionLocal(id: string): void {
   forgetDocuments(id);
 }
 
+/**
+ * 清空历史成功后同步前端状态(体检 P2)。
+ *
+ * 后端 `sessions_clear` 只清磁盘登记与桥内会话;前端若不清,旧桶会继续接收
+ * 迟到事件、僵尸权限弹窗仍在、排队消息还会被发送到已不存在的会话。
+ */
+export function resetSessionsAfterClear(): void {
+  const ids = Object.keys(buckets.value).filter((id) => id !== "");
+  for (const id of ids) forgetSessionLocal(id);
+  buckets.value = {};
+  activeId.value = "";
+  lastCreatedSessionId.value = "";
+  permissionQueue.value = [];
+  permissionSubmitting.value = false;
+  pendingRestore.value = null;
+  // 清空后所有旧 id 都属于"已删除":迟到事件一律丢弃(代次水位不重置)
+  for (const id of ids) removedSessionIds.value.add(id);
+  deleteInFlight.clear();
+  deletingSessionIds.value.clear();
+}
+
 /** 删除单条历史会话:同 id 在途复用同一 promise,后端成功才清本地痕迹,失败保留并交回错误。 */
 export function deleteSession(sessionId: string, archive = true): Promise<string> {
   const running = deleteInFlight.get(sessionId);
@@ -1334,7 +1423,7 @@ export function useAgentState() {
     sessionId: computed(() => activeId.value),
     /** 最近一次成功新建的会话 id(恢复/切换不更新)。 */
     lastCreatedSessionId: computed(() => lastCreatedSessionId.value),
-    turnInProgress: computed(() => activeBucket()?.busy ?? false),
+    turnInProgress: computed(() => anyBucketBusy()),
     /** 队首可见请求(删除中/已删除会话的挂起请求不展示)。 */
     permission: computed(() => permissionQueue.value.find(isPermissionVisible) ?? null),
     /** 删除在途的会话 id 快照(界面据此中止该目标的媒体/文件准备)。 */

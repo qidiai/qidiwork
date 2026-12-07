@@ -7,8 +7,16 @@ import BidExportModal from "./components/BidExportModal.vue";
 import BidHealthModal from "./components/BidHealthModal.vue";
 import PermissionDialog from "./components/PermissionDialog.vue";
 import OnboardingView from "./components/OnboardingView.vue";
-import { computed, onMounted, ref } from "vue";
-import { autoConnect, initAgent } from "./composables/useAgent";
+import RechargeModal from "./components/RechargeModal.vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
+import { autoConnect, initAgent, pushSystem } from "./composables/useAgent";
+import {
+  bindRechargeReturn,
+  closeRecharge,
+  handleRechargeReturn as refreshAfterRecharge,
+  rechargeOpen,
+  rechargeSeed,
+} from "./composables/useRecharge";
 import { shouldShowOnboarding } from "./composables/useOnboarding";
 import { usePreviewTabs } from "./composables/usePreview";
 import {
@@ -43,7 +51,27 @@ function connectAgent(): void {
   })();
 }
 
+// 充值深链(qidiwork://recharge/return?order_id=...):支付完成后刷新额度并
+// 打开充值弹窗。刷新失败会向上抛出，useRecharge 据此不把订单记为已处理，
+// 同一深链可重试；重复回跳与非法参数由 useRecharge 统一处理。
+function handleRechargeReturn(orderId: string): Promise<void> {
+  return refreshAfterRecharge(orderId, { notify: pushSystem });
+}
+
+let unbindRecharge: (() => void) | null = null;
+
 onMounted(() => {
+  // 深链监听不依赖内核/引导:冷启动或第二实例转发都应尽快接上。
+  void (async () => {
+    try {
+      unbindRecharge = await bindRechargeReturn({
+        onReturn: handleRechargeReturn,
+        onInvalid: () => pushSystem("收到无法识别的充值回跳参数,已忽略。"),
+      });
+    } catch {
+      /* 深链插件不可用(如网页预览):充值入口仍可手动打开 */
+    }
+  })();
   void (async () => {
     if (await shouldShowOnboarding()) {
       // 引导中:只展示 OnboardingView,不 initAgent / autoConnect。
@@ -52,6 +80,11 @@ onMounted(() => {
     }
     connectAgent();
   })();
+});
+
+onUnmounted(() => {
+  unbindRecharge?.();
+  unbindRecharge = null;
 });
 
 // 引导完成/跳过:关闭覆盖层,此时才打开内核门控。
@@ -91,6 +124,7 @@ const gridColumns = computed(() => {
     </button>
     <BidExportModal v-if="showBidExport" @close="showBidExport = false" />
     <BidHealthModal v-if="showBidHealth" @close="showBidHealth = false" />
+    <RechargeModal v-if="rechargeOpen" :initial="rechargeSeed" @close="closeRecharge" />
     <StatusBar />
     <PermissionDialog />
     <OnboardingView v-if="showOnboarding" @done="onOnboardingDone" />

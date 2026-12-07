@@ -6,9 +6,11 @@
 #
 # 与 GitHub 侧的差异(有意为之):
 # - Linux 容器(rust:1 + apt 装 protoc/python3);Windows 专属验证
-#   (WPS COM 页数实测)在 CI 上本就降级,仍归 GitHub 侧
-# - cargo deny 只查 licenses:全量检查会被 10 个未处理的 RUSTSEC
-#   advisory 挡红(清理是独立议题,尚未决策,见 CHANGELOG/会话记录)
+#   (WPS COM 页数实测、GUI 的 Tauri Rust 全量测试)仍归 GitHub 侧
+# - licenses + advisories 与 GitHub 对齐上闸:2026-12-07 起 cargo update
+#   清掉了所有可修的 semver 兼容项,残余 advisory 在根 deny.toml 逐条注释
+#   (docs/ops/dependency-advisory-triage.md),不再需要"只查 licenses"
+# - 前端构建/审计(gui)与 Python 沙箱单测在独立 node:22 / python:3.12 容器跑
 # - fmt / clippy 不上线:本 fork 上游基线不干净(GitHub 侧同为 advisory)
 # - 工具链由仓库里的 rust-toolchain.toml(stable)驱动,镜像只提供 rustup
 #
@@ -57,18 +59,66 @@ main:
               PY
                 exit "$rc"
               fi
-        - name: licenses
+        - name: licenses-advisories
           script:
+            # 与 GitHub 侧对齐：licenses + advisories 都上闸。被接受的
+            # advisory 全部在根 deny.toml 里逐条注释（见
+            # docs/ops/dependency-advisory-triage.md），不做静默 ignore。
             - apt-get update -qq
             - apt-get install -y -qq protobuf-compiler
             - cargo install cargo-deny --locked
-            - cargo deny check licenses
+            - cargo deny check licenses advisories
+        - name: gui-deny-advisories
+          script:
+            # GUI 是独立 workspace（自己的 Cargo.lock），根 job 的 cargo deny
+            # 不覆盖它；这里只查 advisories（licenses 与根依赖集一致）。
+            # GUI 的 Rust 全量测试仍由 GitHub gui required job 承担
+            # （Windows + WebView2 链接环境，CNB 的 Linux 容器跑不了）。
+            - apt-get update -qq
+            - cargo install cargo-deny --locked
+            - cd gui/src-tauri && cargo deny check advisories
         - name: prompt-template-drift
           script:
             - apt-get update -qq
             - apt-get install -y -qq python3
             - python3 crates/codegen/cf-agent/scripts/encrypt_templates.py
             - git diff --exit-code -- crates/codegen/cf-agent/src/prompt/prompt_encrypted.rs
+    - docker:
+        # 前端与 Python 沙箱验证用轻量镜像，避免把 Node/Python 塞进 rust:1。
+        image: node:22
+      stages:
+        - name: gui-frontend
+          script:
+            - |
+              set -e
+              cd gui
+              npm ci --no-audit --no-fund
+              # npmmirror 未实现 audit 端点，显式指向 npmjs。
+              npm audit --omit=dev --registry=https://registry.npmjs.org
+              npm run build
+              cd ..
+              node website/qidi-pay/test-site.mjs
+              # 纯 Node 契约检查（无需 cargo）。acp-lifecycle / document-import
+              # 会调 cargo，归 GitHub gui required job（Windows + WebView2）跑。
+              for f in gui/tests/check-*.mjs; do
+                case "$f" in
+                  gui/tests/check-acp-lifecycle.mjs|gui/tests/check-document-import.mjs)
+                    echo "skip $f (requires cargo; GitHub gui required job)"
+                    continue
+                    ;;
+                esac
+                echo "::group::$f"
+                node "$f"
+                echo "::endgroup::"
+              done
+    - docker:
+        image: python:3.12
+      stages:
+        - name: payment-sandbox-tests
+          script:
+            - python -m pip install --upgrade pip
+            - pip install -e "services/payment-sandbox[dev]"
+            - pytest services/payment-sandbox -q
   pull_request:
     - docker:
         image: rust:1
@@ -109,15 +159,63 @@ main:
               PY
                 exit "$rc"
               fi
-        - name: licenses
+        - name: licenses-advisories
           script:
+            # 与 GitHub 侧对齐：licenses + advisories 都上闸。被接受的
+            # advisory 全部在根 deny.toml 里逐条注释（见
+            # docs/ops/dependency-advisory-triage.md），不做静默 ignore。
             - apt-get update -qq
             - apt-get install -y -qq protobuf-compiler
             - cargo install cargo-deny --locked
-            - cargo deny check licenses
+            - cargo deny check licenses advisories
+        - name: gui-deny-advisories
+          script:
+            # GUI 是独立 workspace（自己的 Cargo.lock），根 job 的 cargo deny
+            # 不覆盖它；这里只查 advisories（licenses 与根依赖集一致）。
+            # GUI 的 Rust 全量测试仍由 GitHub gui required job 承担
+            # （Windows + WebView2 链接环境，CNB 的 Linux 容器跑不了）。
+            - apt-get update -qq
+            - cargo install cargo-deny --locked
+            - cd gui/src-tauri && cargo deny check advisories
         - name: prompt-template-drift
           script:
             - apt-get update -qq
             - apt-get install -y -qq python3
             - python3 crates/codegen/cf-agent/scripts/encrypt_templates.py
             - git diff --exit-code -- crates/codegen/cf-agent/src/prompt/prompt_encrypted.rs
+    - docker:
+        # 前端与 Python 沙箱验证用轻量镜像，避免把 Node/Python 塞进 rust:1。
+        image: node:22
+      stages:
+        - name: gui-frontend
+          script:
+            - |
+              set -e
+              cd gui
+              npm ci --no-audit --no-fund
+              # npmmirror 未实现 audit 端点，显式指向 npmjs。
+              npm audit --omit=dev --registry=https://registry.npmjs.org
+              npm run build
+              cd ..
+              node website/qidi-pay/test-site.mjs
+              # 纯 Node 契约检查（无需 cargo）。acp-lifecycle / document-import
+              # 会调 cargo，归 GitHub gui required job（Windows + WebView2）跑。
+              for f in gui/tests/check-*.mjs; do
+                case "$f" in
+                  gui/tests/check-acp-lifecycle.mjs|gui/tests/check-document-import.mjs)
+                    echo "skip $f (requires cargo; GitHub gui required job)"
+                    continue
+                    ;;
+                esac
+                echo "::group::$f"
+                node "$f"
+                echo "::endgroup::"
+              done
+    - docker:
+        image: python:3.12
+      stages:
+        - name: payment-sandbox-tests
+          script:
+            - python -m pip install --upgrade pip
+            - pip install -e "services/payment-sandbox[dev]"
+            - pytest services/payment-sandbox -q

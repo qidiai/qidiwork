@@ -9,14 +9,15 @@ import {
   MAX_SHEET_COLS,
   MAX_SHEET_ROWS,
   XLSX_MAX_BYTES,
+  XLSX_WORKER_TIMEOUT_MS,
   renderSheetTable,
   type SheetWorkerReply,
   type SheetWorkerRequest,
 } from "../services/sheetPreview";
-import { openPreviewArtifact } from "../composables/useOffice";
+import { openPreviewArtifact, type ArtifactRef } from "../composables/useOffice";
 import { pushSystem } from "../composables/useAgent";
 
-const props = defineProps<{ task: string; name: string }>();
+const props = defineProps<{ artifact: ArtifactRef }>();
 
 type Phase =
   | { kind: "loading" }
@@ -39,15 +40,41 @@ let requestSeq = 0;
 let latestSheetId = 0;
 const pending = new Map<
   number,
-  { resolve: (reply: SheetWorkerReply) => void; reject: (e: Error) => void }
+  {
+    resolve: (reply: SheetWorkerReply) => void;
+    reject: (e: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }
 >();
 
-function failPending(message: string): void {
+/** 拒绝所有挂起请求并清掉看门狗(避免终态后 UI 永久等待)。 */
+function rejectPending(message: string): void {
   const entries = [...pending.values()];
   pending.clear();
-  for (const entry of entries) entry.reject(new Error(message));
+  for (const entry of entries) {
+    clearTimeout(entry.timer);
+    entry.reject(new Error(message));
+  }
+}
+
+/** 回收解析线程:解绑回调并 terminate(worker 内的 workbook 是最大一块内存)。 */
+function recycleWorker(): void {
+  const w = worker;
+  worker = null;
+  rejectPending("解析线程已终止");
+  if (!w) return;
+  w.onmessage = null;
+  w.onerror = null;
+  w.onmessageerror = null;
+  w.terminate();
+}
+
+function failPending(message: string): void {
+  rejectPending(message);
   // onerror/onmessageerror 一律落 error 相位,不静默挂住 UI
   phase.value = { kind: "error", message };
+  // 线程已不可信:立即回收,不把 workbook 内存留到组件卸载(体检 P2)。
+  recycleWorker();
 }
 
 function startWorker(): Worker {
@@ -61,6 +88,7 @@ function startWorker(): Worker {
     // 未知 requestId(含已过期的切换请求)直接忽略
     if (!entry) return;
     pending.delete(reply.id);
+    clearTimeout(entry.timer);
     entry.resolve(reply);
   };
   w.onerror = (event) => failPending(event.message || "解析线程异常");
@@ -72,7 +100,19 @@ function send(request: SheetWorkerRequest): Promise<SheetWorkerReply> {
   const w = worker;
   if (!w) return Promise.reject(new Error("解析线程不可用"));
   return new Promise<SheetWorkerReply>((resolve, reject) => {
-    pending.set(request.id, { resolve, reject });
+    // 主线程看门狗:worker 内 SheetJS 同步解析无法自中断,超时即 terminate,
+    // 防止恶意/超大工作簿让预览永久转圈。
+    const timer = setTimeout(() => {
+      if (!pending.has(request.id)) return;
+      pending.delete(request.id);
+      reject(
+        new Error(
+          `工作表解析超时（>${Math.round(XLSX_WORKER_TIMEOUT_MS / 1000)} 秒），已终止解析线程`,
+        ),
+      );
+      recycleWorker();
+    }, XLSX_WORKER_TIMEOUT_MS);
+    pending.set(request.id, { resolve, reject, timer });
     // parse 带 transfer:字节所有权移交 worker,主线程不再持有副本
     if (request.kind === "parse") w.postMessage(request, [request.bytes]);
     else w.postMessage(request);
@@ -96,10 +136,13 @@ async function load(): Promise<void> {
   activeSheet.value = "";
   truncated.value = false;
   try {
+    // 重复加载(手动刷新/重挂载前的兜底)先回收旧线程,避免双 worker 泄漏。
+    recycleWorker();
     worker = startWorker();
     const b64 = await invoke<string>("office_read_file", {
-      task: props.task,
-      name: props.name,
+      task: props.artifact.task,
+      path: props.artifact.path,
+      registeredAt: props.artifact.registered_at,
       // 后端在读文件前短路超大文件(max_bytes 恒被钳制在 32MB 内)
       maxBytes: XLSX_MAX_BYTES,
     });
@@ -167,7 +210,7 @@ async function showSheet(name: string): Promise<void> {
 
 async function openInSystem(): Promise<void> {
   try {
-    await openPreviewArtifact(props.task, props.name);
+    await openPreviewArtifact(props.artifact);
   } catch (e) {
     pushSystem(`打开失败:${String(e)}`);
   }
@@ -175,10 +218,8 @@ async function openInSystem(): Promise<void> {
 
 onMounted(load);
 onUnmounted(() => {
-  // 终止线程释放 workbook;挂起请求随实例销毁,不再结算
-  pending.clear();
-  worker?.terminate();
-  worker = null;
+  // 终止线程释放 workbook;挂起请求统一 reject(避免 await 永久悬挂)。
+  recycleWorker();
 });
 </script>
 

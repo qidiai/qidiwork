@@ -8,10 +8,10 @@
 import { ref, onMounted, onUnmounted } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { base64ToBytes } from "../services/bytes";
-import { openPreviewArtifact } from "../composables/useOffice";
+import { openPreviewArtifact, type ArtifactRef } from "../composables/useOffice";
 import { pushSystem } from "../composables/useAgent";
 
-const props = defineProps<{ task: string; name: string }>();
+const props = defineProps<{ artifact: ArtifactRef }>();
 
 type Phase =
   | { kind: "loading" }
@@ -25,8 +25,9 @@ async function load(): Promise<void> {
   phase.value = { kind: "loading" };
   try {
     const b64 = await invoke<string>("office_read_file", {
-      task: props.task,
-      name: props.name,
+      task: props.artifact.task,
+      path: props.artifact.path,
+      registeredAt: props.artifact.registered_at,
     });
     const bytes = base64ToBytes(b64);
     // PDF 首字节校验(%PDF-):防 manifest 指向非 PDF 内容被误投给查看器
@@ -45,7 +46,7 @@ async function load(): Promise<void> {
 
 async function openInSystem(): Promise<void> {
   try {
-    await openPreviewArtifact(props.task, props.name);
+    await openPreviewArtifact(props.artifact);
   } catch (e) {
     pushSystem(`打开失败:${String(e)}`);
   }

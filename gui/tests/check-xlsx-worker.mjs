@@ -52,6 +52,9 @@ assert.ok(componentSrc.includes('new Worker('), 'XlsxPreview.vue 必须在 Worke
 assert.ok(!/\.innerHTML\s*=/.test(protocolSrc), 'sheetPreview.ts 禁止用 innerHTML 写内容');
 assert.ok(!/\.innerHTML\s*=/.test(componentSrc), 'XlsxPreview.vue 禁止用 innerHTML 写内容');
 assert.ok(componentSrc.includes('{{ MAX_SHEET_ROWS }}') && componentSrc.includes('{{ MAX_SHEET_COLS }}'), '截断文案必须引用 MAX 常量');
+assert.ok(coreSrc.includes('preflightWorkbookBytes'), 'core 必须提供 ZIP 预检');
+assert.ok(/parseWorkbookBytes[\s\S]*preflightWorkbookBytes/.test(coreSrc), '解析前必须先预检');
+assert.ok(componentSrc.includes('XLSX_WORKER_TIMEOUT_MS'), 'worker 请求必须有主线程超时看门狗');
 
 const coreImportSources = importSources(coreSrc);
 assert.deepEqual(coreImportSources, ['xlsx', 'xlsx'], 'core 只允许 import xlsx(值 + 类型)');
@@ -87,6 +90,50 @@ fs.writeFileSync(path.join(dir, 'big-1000x200.xlsx'), bigBytes);
 
 const parsedBig = core.parseWorkbookBytes(bigBytes);
 assert.deepEqual(parsedBig.names, ['大表'], 'parse 必须回传 sheet 名列表');
+// ---- zip bomb 预检:中央目录篡改夹具(不解压即拒绝) ----
+const u16 = (buf, off) => buf[off] | (buf[off + 1] << 8);
+const u32 = (buf, off) => (buf[off] | (buf[off + 1] << 8) | (buf[off + 2] << 16) | (buf[off + 3] << 24)) >>> 0;
+const writeU32 = (buf, off, value) => {
+  buf[off] = value & 0xff;
+  buf[off + 1] = (value >>> 8) & 0xff;
+  buf[off + 2] = (value >>> 16) & 0xff;
+  buf[off + 3] = (value >>> 24) & 0xff;
+};
+function findEocd(buf) {
+  for (let i = buf.length - 22; i >= 0; i--) {
+    if (u32(buf, i) === 0x06054b50) return i;
+  }
+  return -1;
+}
+function patchedWorkbook(patch) {
+  const buf = Uint8Array.from(bigBytes);
+  const eocd = findEocd(buf);
+  assert.ok(eocd >= 0, '夹具必须能找到 EOCD');
+  patch(buf, eocd, u32(buf, eocd + 16));
+  return buf;
+}
+// 压缩比炸弹:小压缩字节宣称 4MiB 解压
+const ratioBomb = patchedWorkbook((buf, _eocd, cd) => {
+  writeU32(buf, cd + 20, 1024);
+  writeU32(buf, cd + 24, 4 * 1024 * 1024);
+});
+assert.throws(() => core.preflightWorkbookBytes(ratioBomb), /压缩比/, '高压缩比必须拒绝');
+// 总量炸弹:压缩比 1:1 但总量超 128MiB
+const totalBomb = patchedWorkbook((buf, _eocd, cd) => {
+  const huge = 140 * 1024 * 1024;
+  writeU32(buf, cd + 20, huge);
+  writeU32(buf, cd + 24, huge);
+});
+assert.throws(() => core.preflightWorkbookBytes(totalBomb), /总尺寸/, '总解压尺寸超限必须拒绝');
+// 条目数炸弹:中央目录总条目数超上限
+const entryBomb = patchedWorkbook((buf, eocd) => {
+  buf[eocd + 10] = 0xff;
+  buf[eocd + 11] = 0xff;
+});
+assert.throws(() => core.preflightWorkbookBytes(entryBomb), /zip64|条目数/, '条目数/zip64 必须拒绝');
+// 合法工作簿预检通过
+core.preflightWorkbookBytes(bigBytes);
+
 const big = core.extractSheetRows(parsedBig.wb, '大表');
 assert.equal(big.totalRows, 1000, 'totalRows 是整表行数');
 assert.equal(big.totalCols, 200, 'totalCols 是整表列数');
@@ -152,7 +199,8 @@ assert.throws(() => core.extractSheetRows(protoWb, '__proto__'), /非法工作�
 assert.throws(() => core.extractSheetRows(protoWb, 'constructor'), /非法工作表名/);
 assert.equal(core.extractSheetRows(protoWb, '正常').rows[0][0], '可见');
 
-console.log('OK: 分层/常量/1000×200 截断/维度/首末单元格/空 sheet/非 A1 起始/__proto__ 过滤/普通文本 全部通过');
-console.log('残余风险(本期不解决,规格 T5b1 第 7 条):');
-console.log('  - zip bomb / 解压后尺寸无上限:只限制 32MB 压缩字节(worker 内同样受此上限)');
-console.log('  - 500×100=5 万 td 仍在主线程同步建 DOM;取消只到 worker.terminate,进度/细粒度取消记跟进');
+console.log('OK: 分层/常量/预检(zip bomb)/1000×200 截断/维度/首末单元格/空 sheet/非 A1 起始/__proto__ 过滤/普通文本 全部通过');
+console.log('残余风险:');
+console.log('  - sheet 维度无法在不解压时可靠预检:以中央目录总解压尺寸上限 + 500×100 截断 fail-closed');
+console.log('  - worker 内 SheetJS 同步解析不能自中断:主线程 20s 看门狗 terminate 兜底');
+console.log('  - 500×100=5 万 td 仍在主线程同步建 DOM;进度/细粒度取消记跟进');

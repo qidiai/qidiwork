@@ -360,7 +360,7 @@ mod tests {
         #[cfg(windows)]
         {
             if !create_link(&dir.join("dangling.png"), Path::new("missing-target.png"), &[]) {
-                eprintln!("path_guard: 跳过悬空 symlink 测试（mklink 未成功，需管理员权限）");
+                crate::test_support::skip_permission_test("path_guard dangling file symlink");
                 let _ = std::fs::remove_dir_all(&dir);
                 return;
             }
@@ -399,7 +399,7 @@ mod tests {
         #[cfg(windows)]
         {
             if !create_link(&link, &dir.join("nonexistent-target"), &["/D"]) {
-                eprintln!("path_guard: 跳过悬空 symlink 目录测试（mklink /D 未成功）");
+                crate::test_support::skip_permission_test("path_guard dangling dir symlink");
                 let _ = std::fs::remove_dir_all(&dir);
                 return;
             }
@@ -426,7 +426,7 @@ mod tests {
         #[cfg(windows)]
         {
             if !create_link(&link, &outside, &["/J"]) {
-                eprintln!("path_guard: 跳过逃逸 symlink 测试（mklink /J 未成功）");
+                crate::test_support::skip_permission_test("path_guard escape dir junction");
                 let _ = std::fs::remove_dir_all(&dir);
                 let _ = std::fs::remove_dir_all(&outside);
                 return;

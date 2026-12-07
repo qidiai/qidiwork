@@ -461,7 +461,7 @@ async fn forget_clears_waiter_and_rejects_late_answers_without_touching_sibling(
     f.cancelled_once(760);
     let events = f.drain();
     assert!(
-        matches!(events.as_slice(), [BridgeEvent::PermissionCancelled { session_id, request_id: None, reason }]
+        matches!(events.as_slice(), [BridgeEvent::PermissionCancelled { session_id, request_id: None, reason, .. }]
         if session_id == "a" && reason == "session_removed"),
         "{events:?}"
     );
@@ -534,7 +534,7 @@ async fn turn_response_cleans_permissions_inside_bridge_idempotently() {
     let events = f.drain();
     assert!(
         matches!(events.as_slice(), [
-        BridgeEvent::PermissionCancelled { session_id, request_id: None, reason },
+        BridgeEvent::PermissionCancelled { session_id, request_id: None, reason, .. },
         BridgeEvent::TurnUsage { .. }, BridgeEvent::TurnCompleted { stop_reason, .. }
     ] if session_id == "a" && reason == "turn_ended" && stop_reason == "end_turn"),
         "{events:?}"

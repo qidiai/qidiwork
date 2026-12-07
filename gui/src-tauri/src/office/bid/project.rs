@@ -26,10 +26,12 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::markdown::{detect_chapter_title, parse_chapter_markdown, parse_markdown_with, renumber};
+use super::markdown::{
+    detect_chapter_title, parse_chapter_markdown, parse_markdown_with, renumber,
+};
 use super::model::{BidExportRequest, Chapter};
-use super::path_guard::{resolve_project_file, FileKind};
-use super::paths::{resolve_from, DEFAULT_STYLE_ID};
+use super::path_guard::{FileKind, resolve_project_file};
+use super::paths::{DEFAULT_STYLE_ID, resolve_from};
 use super::{BidError, BidResult};
 
 /// 项目清单文件名
@@ -120,29 +122,48 @@ pub fn load_manifest(dir: &Path) -> BidResult<ProjectManifest> {
 }
 
 /// 合并所有章节文件 → `BidExportRequest`（`output_path` 留空，由 CLI 覆盖）。
+///
+/// 只返回请求本身；需要缺图等告警的调用方用 [`build_request_with_warnings`]。
 pub fn build_request(dir: &Path, number: bool) -> BidResult<BidExportRequest> {
+    Ok(build_request_with_warnings(dir, number)?.0)
+}
+
+/// 合并所有章节 → `(请求, 告警)`。
+///
+/// 告警目前是缺图提示（`缺图: <path>`）。**缺图不阻断导出**（§7.4），但必须
+/// 让调用方看得见：CLI `build` 打印 `WARN …`，否则 `strict_images=false` 时
+/// 会静默导出少图的标书（体检 P1-2）。
+pub fn build_request_with_warnings(
+    dir: &Path,
+    number: bool,
+) -> BidResult<(BidExportRequest, Vec<String>)> {
     let manifest = load_manifest(dir)?;
     let paths = chapter_paths(dir, &manifest)?;
 
     let mut chapters: Vec<Chapter> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
     for path in &paths {
-        let (mut parsed, warnings) = parse_chapter(&manifest, dir, path)?;
+        let (mut parsed, chapter_warnings) = parse_chapter(&manifest, dir, path)?;
         chapters.append(&mut parsed);
-        // 缺图 warning 由 CLI 打印（`WARN 缺图: …`），本层只保证不阻断、不留悬空图片引用
-        let _ = warnings;
+        for warning in chapter_warnings {
+            push_unique(&mut warnings, warning);
+        }
     }
     if number {
         renumber(&mut chapters);
     }
 
-    Ok(BidExportRequest {
-        title: manifest.title,
-        chapters,
-        output_path: String::new(),
-        style_id: manifest.style_id,
-        figure_width_cm: manifest.figure_width_cm,
-        max_pages: manifest.max_pages,
-    })
+    Ok((
+        BidExportRequest {
+            title: manifest.title,
+            chapters,
+            output_path: String::new(),
+            style_id: manifest.style_id,
+            figure_width_cm: manifest.figure_width_cm,
+            max_pages: manifest.max_pages,
+        },
+        warnings,
+    ))
 }
 
 /// 体检：返回问题列表（空 = 健康）。清单缺失不 Err，而是作为一条问题返回，便于 `check` 汇总。
@@ -218,11 +239,13 @@ pub(crate) fn chapter_paths(dir: &Path, manifest: &ProjectManifest) -> BidResult
 /// T4c：扫描前先 canonicalize 项目根与章节目录，验证章节目录在项目内且是目录；
 /// `read_dir` 后不再先 `is_file`，直接走守卫判存在/安全。
 fn list_chapters_dir(dir: &Path) -> BidResult<Vec<PathBuf>> {
-    let canon_root = dunce::canonicalize(dir).map_err(|e| {
-        BidError::new(format!("项目根目录无法解析: {}（{e}）", dir.display()))
-    })?;
+    let canon_root = dunce::canonicalize(dir)
+        .map_err(|e| BidError::new(format!("项目根目录无法解析: {}（{e}）", dir.display())))?;
     if !canon_root.is_dir() {
-        return Err(BidError::new(format!("项目根目录不是目录: {}", dir.display())));
+        return Err(BidError::new(format!(
+            "项目根目录不是目录: {}",
+            dir.display()
+        )));
     }
     let chapters_dir = dir.join(CHAPTERS_DIR);
     // 先 symlink_metadata 探测：NotFound → 空列表；其他 Err → 硬 Err（不吞 PermissionDenied）。
@@ -233,7 +256,7 @@ fn list_chapters_dir(dir: &Path) -> BidResult<Vec<PathBuf>> {
             return Err(BidError::new(format!(
                 "章节目录无法访问: {}（{e}）；请检查目录权限",
                 chapters_dir.display()
-            )))
+            )));
         }
         Ok(meta) if meta.is_symlink() => dunce::canonicalize(&chapters_dir).map_err(|e| {
             BidError::new(format!(
@@ -248,7 +271,7 @@ fn list_chapters_dir(dir: &Path) -> BidResult<Vec<PathBuf>> {
                 return Err(BidError::new(format!(
                     "章节目录无法解析: {}（{e}）；请检查目录权限",
                     chapters_dir.display()
-                )))
+                )));
             }
         },
     };
@@ -273,9 +296,8 @@ fn list_chapters_dir(dir: &Path) -> BidResult<Vec<PathBuf>> {
     })?;
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     for entry in entries {
-        let entry = entry.map_err(|e| {
-            BidError::new(format!("读取章节目录条目失败: {e}；请检查目录读取权限"))
-        })?;
+        let entry = entry
+            .map_err(|e| BidError::new(format!("读取章节目录条目失败: {e}；请检查目录读取权限")))?;
         let name = entry.file_name();
         let name_str = name.to_string_lossy().into_owned();
         // 只收 .md；守卫直接判存在/安全（不再先 is_file）
@@ -341,7 +363,8 @@ fn parse_chapter(
         _ => {
             // 旧语义：预置书名 H1，让解析器忽略文件自身 H1；`##` 各自成章
             let prefixed = format!("# {}\n\n{src}", manifest.title.trim());
-            let (_title, chapters) = parse_markdown_with(&prefixed, base_dir, false).map_err(fail)?;
+            let (_title, chapters) =
+                parse_markdown_with(&prefixed, base_dir, false).map_err(fail)?;
             Ok((chapters, Vec::new()))
         }
     }
@@ -398,10 +421,8 @@ mod tests {
     const TITLE: &str = "某县2026年度高标准农田建设项目施工组织设计";
 
     fn tmp_project(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "qidi-bid-p12-proj-{tag}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("qidi-bid-p12-proj-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -473,7 +494,11 @@ mod tests {
         write_manifest(&dir, Vec::new());
         // 故意先写 02，再写 01：合并顺序必须仍按文件名
         write_chapter(&dir, "02-施工部署.md", "# 施工部署\n\n先地下后地上。\n");
-        write_chapter(&dir, "01-工程概况.md", "# 工程概况\n\n本工程为省级中心村建设项目。\n");
+        write_chapter(
+            &dir,
+            "01-工程概况.md",
+            "# 工程概况\n\n本工程为省级中心村建设项目。\n",
+        );
 
         let req = build_request(&dir, true).unwrap();
         assert_eq!(req.title, TITLE, "书名取 manifest，不用文件 H1");
@@ -605,7 +630,10 @@ mod tests {
 
         let req = build_request(&dir, true).unwrap();
         assert_eq!(req.chapters.len(), 1, "一文件一章");
-        assert_eq!(req.chapters[0].title, "一、工程概况", "不得出现'第一章 一、'");
+        assert_eq!(
+            req.chapters[0].title, "一、工程概况",
+            "不得出现'第一章 一、'"
+        );
         let heading = req.chapters[0]
             .blocks
             .iter()
@@ -661,7 +689,11 @@ mod tests {
                 r#"{{"title":"{TITLE}","strict_images":true,"chapters":["chapters/01-ch1.md"]}}"#
             ),
         );
-        write_chapter(&dir, "01-ch1.md", "# 工程概况\n\n![平面布置](assets/nope.png)\n");
+        write_chapter(
+            &dir,
+            "01-ch1.md",
+            "# 工程概况\n\n![平面布置](assets/nope.png)\n",
+        );
 
         let err = build_request(&dir, true).unwrap_err();
         assert!(
@@ -763,14 +795,13 @@ mod tests {
         let dir = tmp_project("chapters-escape");
         write_manifest(&dir, Vec::new()); // 走目录扫描
         let chapters = dir.join(CHAPTERS_DIR);
-        let outside =
-            std::env::temp_dir().join(format!("qidi-bid-outside-{}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("qidi-bid-outside-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&outside);
         std::fs::create_dir_all(&outside).unwrap();
         #[cfg(windows)]
         {
             if !create_link(&chapters, &outside, &["/J"]) {
-                eprintln!("project: 跳过 chapters junction 测试（mklink /J 未成功）");
+                crate::test_support::skip_permission_test("project chapters junction");
                 let _ = std::fs::remove_dir_all(&dir);
                 let _ = std::fs::remove_dir_all(&outside);
                 return;
@@ -796,7 +827,7 @@ mod tests {
         #[cfg(windows)]
         {
             if !create_link(&chapters, &dir.join("nonexistent-target"), &["/D"]) {
-                eprintln!("project: 跳过 chapters 悬空 symlink 测试（mklink /D 未成功）");
+                crate::test_support::skip_permission_test("project chapters dangling symlink");
                 let _ = std::fs::remove_dir_all(&dir);
                 return;
             }

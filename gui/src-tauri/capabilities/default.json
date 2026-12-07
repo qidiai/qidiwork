@@ -10,6 +10,7 @@
     "core:app:default",
     "core:window:default",
     "notification:default",
-    "dialog:allow-open"
+    "dialog:allow-open",
+    "deep-link:default"
   ]
 }

@@ -18,6 +18,40 @@ param(
 
 Set-Location $PSScriptRoot
 
+# --- 结果文件:NUL/UTF-8 无 BOM ---------------------------------------
+# Set-Content 在 Windows PowerShell 5.1 下默认写 ANSI(或 4.x 的 UTF-16),
+# 中文结果在 CI/记事本里会乱码;显式用无 BOM UTF-8 落盘。
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+function Write-Result([string]$text) {
+    [System.IO.File]::WriteAllText((Join-Path $PSScriptRoot "build_result.txt"), $text, $utf8NoBom)
+}
+
+# --- 发布预检:更新包验签公钥(硬门禁) --------------------------------
+# 公钥在客户端是 option_env!("QIDIWORK_UPDATER_PUBKEY"):为空时 updater 会
+# 静默跳过验签(见 gui/src-tauri/src/updater.rs §U.2),等于发布一个"任何人
+# 都能伪造更新包"的版本。这里在编译前就拦下:非空 + 标准 base64 + 32 字节
+# + 合法 Ed25519 公钥格式(校验逻辑与单测见 tools/release/)。
+$validateKey = Join-Path $PSScriptRoot "tools\release\validate-update-key.py"
+if (-not $env:QIDIWORK_UPDATER_PUBKEY) {
+    Write-Result "FAIL - 未设置 QIDIWORK_UPDATER_PUBKEY(空公钥会让客户端跳过更新验签)"
+    Write-Host "!!!! 未设置 QIDIWORK_UPDATER_PUBKEY,拒绝发布"
+    Write-Host "     生成/导出公钥见 tools/release/README.md;客户端验签契约见 docs/ops/updater.md"
+    [console]::beep(400, 500)
+    exit 1
+}
+& python $validateKey
+if ($LASTEXITCODE -ne 0) {
+    Write-Result "FAIL - QIDIWORK_UPDATER_PUBKEY 校验失败(见上方 python 输出)"
+    Write-Host "!!!! QIDIWORK_UPDATER_PUBKEY 不是合法的 Ed25519 公钥(base64 32 字节)"
+    [console]::beep(400, 500)
+    exit 1
+}
+Write-Host "预检 OK: QIDIWORK_UPDATER_PUBKEY 合法"
+
+# 发布链不继承 RUSTC_WRAPPER(sccache 等):缓存键不含被注入的 env,可能复用
+# 未注入公钥的旧产物,导致发布的二进制仍然跳过验签。
+Remove-Item Env:RUSTC_WRAPPER -ErrorAction SilentlyContinue
+
 if (-not $env:PROTOC) {
     $localProtoc = Join-Path $PSScriptRoot "bin\bin\protoc.exe"
     if (Test-Path $localProtoc) { $env:PROTOC = $localProtoc }
@@ -31,7 +65,7 @@ function Step($name, $block) {
     Write-Host "==== $name ===="
     & $block *>> $log
     if ($LASTEXITCODE -ne 0) {
-        Set-Content -Path build_result.txt -Value "FAIL - $name 失败,详见 build_log.txt"
+        Write-Result "FAIL - $name 失败,详见 build_log.txt"
         Write-Host "!!!! $name 失败(退出码 $LASTEXITCODE),日志: $log"
         [console]::beep(400, 500)
         exit 1
@@ -50,13 +84,13 @@ Step "1/4 内核 cargo build --release -p cf-pager-bin" {
 
 $kernel = Join-Path $PSScriptRoot "target\release\qidiwork.exe"
 if (-not (Test-Path $kernel)) {
-    Set-Content -Path build_result.txt -Value "FAIL - 未找到 $kernel"
+    Write-Result "FAIL - 未找到 $kernel"
     Write-Host "!!!! 内核产物缺失:$kernel"
     exit 1
 }
 
 if ($SkipInstaller) {
-    Set-Content -Path build_result.txt -Value "OK - 仅内核: $kernel"
+    Write-Result "OK - 仅内核: $kernel"
     Write-Host "已按 -SkipInstaller 跳过安装包构建"
     exit 0
 }
@@ -78,12 +112,12 @@ Step "3/4 Tauri 打包 npx tauri build(NSIS)" {
 
 $installer = Get-ChildItem (Join-Path $PSScriptRoot "gui\src-tauri\target\release\bundle\nsis") -Filter "*.exe" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 if (-not $installer) {
-    Set-Content -Path build_result.txt -Value "FAIL - 未找到 NSIS 安装包(bundle\nsis 目录为空)"
+    Write-Result "FAIL - 未找到 NSIS 安装包(bundle\nsis 目录为空)"
     Write-Host "!!!! 安装包产物缺失,检查 build_log.txt 中 tauri build 段"
     exit 1
 }
 
-Set-Content -Path build_result.txt -Value "OK - 内核: $kernel; 安装包: $($installer.FullName)"
+Write-Result "OK - 内核: $kernel; 安装包: $($installer.FullName)"
 Write-Host ""
 Write-Host "======================================"
 Write-Host " 发布链完成!"

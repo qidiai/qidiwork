@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https:; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>登录中 · QidiWork 充值中心</title>
+<link rel="stylesheet" href="/assets/pay.css">
+</head>
+<body data-page="login">
+<header class="site-header">
+  <a class="brand" href="/">
+    <span class="brand-mark" aria-hidden="true">Q</span>
+    <span class="brand-text">QidiWork <em>充值中心</em></span>
+  </a>
+</header>
+
+<main class="page">
+  <section class="card centered" aria-labelledby="loginTitle">
+    <h1 id="loginTitle">正在登录</h1>
+    <p id="loginStatus" class="status" role="status">正在校验登录票据…</p>
+    <div id="loginSpinner" class="spinner" aria-hidden="true"></div>
+    <p id="loginError" class="error" role="alert" hidden></p>
+    <p id="loginHint" class="muted">登录票据只能使用一次，校验通过后会立即失效。</p>
+    <div class="actions">
+      <button id="loginRetry" class="button primary" type="button" hidden>重试登录</button>
+      <a id="backToApp" class="button ghost" href="qidiwork://recharge/return">返回 QidiWork</a>
+    </div>
+    <noscript><p class="error">本页面需要启用 JavaScript 才能完成登录。</p></noscript>
+  </section>
+</main>
+
+<footer class="site-footer">
+  <p class="muted">登录成功后由服务端下发 HttpOnly 会话 Cookie，页面脚本不接触登录令牌。</p>
+</footer>
+
+<script src="/assets/api.js"></script>
+<script src="/assets/pay.js"></script>
+</body>
+</html>

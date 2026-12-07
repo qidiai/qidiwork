@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qidi-payment-sandbox"
+version = "0.1.0"
+description = "QIDI Code sandboxed recharge / credit service (no real merchant calls by default)"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.110,<1.0",
+    "uvicorn[standard]>=0.27,<1.0",
+    "pydantic>=2.5,<3",
+    "PyJWT[crypto]>=2.8,<3",
+    "cryptography>=42,<50",
+    "itsdangerous>=2.1,<3",
+    "httpx>=0.27,<1",
+]
+
+[project.optional-dependencies]
+alipay = ["alipay-sdk-python>=3.3,<4"]
+wechat = ["wechatpayv3>=1.2,<2"]
+dev = [
+    "pytest>=8,<9",
+    "pytest-timeout>=2.2,<3",
+]
+
+[project.scripts]
+payment-sandbox = "payment_sandbox.main:main"
+
+[tool.setuptools.packages.find]
+include = ["payment_sandbox*"]
+
+[tool.setuptools.package-data]
+payment_sandbox = ["resources/*.json", "schema.sql"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+filterwarnings = ["ignore::DeprecationWarning"]

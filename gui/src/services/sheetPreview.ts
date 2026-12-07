@@ -14,6 +14,10 @@ export const MAX_SHEET_COLS = 100;
  * 一致。invoke 时作为 maxBytes 传下去让后端读数前短路,解码后再复核一次。 */
 export const XLSX_MAX_BYTES = 32 * 1024 * 1024;
 
+/** 解析线程单请求超时(毫秒):SheetJS 解压是同步的,worker 内无法自中断,
+ * 由主线程看门狗超时后 terminate 并拒绝挂起请求(恶意/超大工作簿兜底)。 */
+export const XLSX_WORKER_TIMEOUT_MS = 20_000;
+
 /** Worker 协议:单个递增 requestId,parse/sheet 共用一条通道。 */
 export interface ParseRequest {
   id: number;

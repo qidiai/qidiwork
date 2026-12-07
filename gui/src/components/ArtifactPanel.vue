@@ -2,6 +2,7 @@
 import { ref, watch } from "vue";
 import {
   initOffice,
+  artifactRef,
   openArtifact,
   revealArtifact,
   removeArtifact,
@@ -9,7 +10,7 @@ import {
   useOfficeState,
   type ArtifactCard,
 } from "../composables/useOffice";
-import { openPreview, closePreview, previewKey } from "../composables/usePreview";
+import { openPreview, closePreview, previewKey, previewTab } from "../composables/usePreview";
 import { pushSystem } from "../composables/useAgent";
 import { panelCollapsed, panelWidth, PANEL_MIN, PANEL_MAX } from "../composables/useUiLayout";
 
@@ -34,7 +35,7 @@ watch(() => artifacts.value.length, (count, previous) => {
   if (count > previous && panelCollapsed.value) unseen.value = true;
 });
 watch(panelCollapsed, (collapsed) => { if (!collapsed) unseen.value = false; });
-void initOffice();
+void initOffice().catch((e) => pushSystem(`办公工作区初始化失败:${String(e)}`));
 
 function canPreview(name: string): boolean {
   const dot = name.lastIndexOf(".");
@@ -49,9 +50,12 @@ async function open(card: ArtifactCard): Promise<void> {
 }
 
 function preview(card: ArtifactCard): void {
-  const task = card.task;
-  if (!task) { pushSystem("产物卡片缺少所属任务,无法预览"); return; }
-  openPreview({ key: previewKey(task, card.name), task, name: card.name });
+  try {
+    // 完整引用(含 path+registered_at):同名产物的预览 Tab 互不覆盖
+    openPreview(previewTab(artifactRef(card)));
+  } catch (e) {
+    pushSystem(`无法预览：${String(e)}`);
+  }
 }
 
 /** 支持的类型进内部预览；其余类型直接用系统默认程序打开。 */
@@ -72,6 +76,11 @@ function toggleDeleteMenu(card: ArtifactCard): void {
   deleteMenuFor.value = deleteMenuFor.value === key ? "" : key;
 }
 
+/** 卡片对应的预览 Tab key(无完整引用时为 null:旧卡片不参与关 Tab)。 */
+function tabKeyOf(card: ArtifactCard): string | null {
+  try { return previewKey(artifactRef(card)); } catch { return null; }
+}
+
 async function removeFromPanel(card: ArtifactCard): Promise<void> {
   // 命令执行期间用户可能切换任务:对卡片所属任务生效。
   const task = card.task ?? "";
@@ -84,7 +93,7 @@ async function removeFromPanel(card: ArtifactCard): Promise<void> {
     pushSystem(`移除失败：${String(e)}`);
   } finally {
     // 当前任务未变才关闭该产物的预览 Tab（useOffice 已负责重拉列表）。
-    if (currentTask.value === task) closePreview(previewKey(task, card.name));
+    if (currentTask.value === task) { const key = tabKeyOf(card); if (key) closePreview(key); }
     deleteMenuFor.value = "";
     removing.value = "";
   }
@@ -105,7 +114,7 @@ async function deleteFile(card: ArtifactCard): Promise<void> {
     pushSystem(`删除失败：${String(e)}`);
   } finally {
     // 任务已切换时不关闭新任务里同名文件的预览。
-    if (currentTask.value === task) closePreview(previewKey(task, card.name));
+    if (currentTask.value === task) { const key = tabKeyOf(card); if (key) closePreview(key); }
     deleteMenuFor.value = "";
     deleting.value = "";
   }

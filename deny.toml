@@ -25,6 +25,42 @@ multiple-versions = "warn"
 db-urls = ["https://github.com/RustSec/advisory-db"]
 version = 2
 yanked = "deny"
+# 已评估的残余 advisory（2026-12-07 cargo update 之后仍存在）。
+# 逐条理由、可达性与复审日期见 docs/ops/dependency-advisory-triage.md。
+# 原则：能升就升；这里只留需要跨大版本迁移或上游无修复的条目。
+# 任何新增 ignore 必须先写进该文档，禁止静默放宽。
+ignore = [
+    # rsa 0.9.10：仅 jsonwebtoken 10 的 rust_crypto(dev/测试 HS256)与 cf-shell
+    # dev-dependency 触达；无 RSA 私钥运算路径。升 rsa 0.10 需 jsonwebtoken 大版本。
+    "RUSTSEC-2023-0071",
+    # git2 0.20.4：Remote::list()/Blame::blame_buffer 全仓库未调用；计划随 git2 0.21
+    # 升级消除（9 个 crate 需同步改 ^0.20）。
+    "RUSTSEC-2026-0183",
+    "RUSTSEC-2026-0184",
+    # zip 3.0.0（cf-tools PPTX 读取 / GUI docx 读写）：只用 by_name/by_index，
+    # 不调用 extract()/ZipStreamReader，AES feature 关闭；升 zip 9 需 API 迁移。
+    "RUSTSEC-2026-0367",
+    "RUSTSEC-2026-0368",
+    "RUSTSEC-2026-0369",
+    "RUSTSEC-2026-0429",
+    "RUSTSEC-2026-0545",
+    "RUSTSEC-2026-0548",
+    # crypto-bigint 0.5.5（elliptic-curve 0.13 链）：无秘密标量运算的可观测路径；
+    # 修复需 elliptic-curve 0.14 / ed25519-dalek 大版本迁移。
+    "RUSTSEC-2026-0387",
+    # rmcp 2.2.0 OAuth SSRF / Streamable HTTP 无界缓冲：威胁模型要求用户主动连接
+    # 恶意 MCP 服务器；修复在 rmcp 3.7/3.9，属 SDK 大版本迁移。
+    "RUSTSEC-2026-0457",
+    "RUSTSEC-2026-0462",
+    # libsqlite3-sys 0.35.0（rusqlite 0.37 bundled）：本地构造 db+wal 文件才触发，
+    # 无法远程利用；计划随 rusqlite ≥ 0.40 升级。
+    "RUSTSEC-2026-0459",
+    # chrono 0.4.45 unmaintained：上游无安全升级路径，非直接选型；跟踪迁移 jiff/time。
+    "RUSTSEC-2026-0543",
+    # curve25519-dalek 4.1.3：只影响 AVX-512 后端，本仓库构建未启用该后端
+    # （feature 仅 alloc/std）；advisory 覆盖全部版本，无安全版本可升。
+    "RUSTSEC-2026-0620",
+]
 
 [sources]
 unknown-registry = "deny"

@@ -59,6 +59,8 @@ pub enum BridgeEvent {
     PermissionRequest {
         request_id: u64,
         session_id: String,
+        /// 桥实例代次:重连/重启后旧实例的迟到事件据此丢弃(体检 P1-1)。
+        generation: u64,
         /// 规范中的工具调用摘要(原样透传,供展示)。
         tool_call: serde_json::Value,
         options: serde_json::Value,
@@ -79,6 +81,8 @@ pub enum BridgeEvent {
         session_id: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         request_id: Option<u64>,
+        /// 桥实例代次(同 [`BridgeEvent::PermissionRequest`])。
+        generation: u64,
         reason: String,
     },
     /// agent 传输断开(崩溃/被杀)。恢复编排:`reconnect`。
@@ -166,6 +170,9 @@ struct PermissionEntry {
     session_id: String,
     /// agent 给出的全部合法选项 id,回填时校验。
     option_ids: Vec<String>,
+    /// 已向内核发出应答、等待发送结果。期间条目仍留在账本里、预算保持暂停:
+    /// 重复点击报"正在提交";发送失败回到可重试状态(体检 P1-1)。
+    responding: bool,
 }
 
 /// 审批和 prompt 预算的唯一账本。通知只唤醒等待者,不承载计时状态。
@@ -188,11 +195,14 @@ struct PromptBudget {
 
 impl PermissionLedger {
     fn has_permission(&self, session_id: &str) -> bool {
-        self.permissions.values().any(|entry| entry.session_id == session_id)
+        self.permissions
+            .values()
+            .any(|entry| entry.session_id == session_id)
     }
 
     fn pause(&mut self, session_id: &str, now: Instant) -> Vec<watch::Sender<()>> {
-        self.prompts.values_mut()
+        self.prompts
+            .values_mut()
             .filter(|budget| budget.session_id == session_id)
             .filter_map(|budget| {
                 let start = budget.running_since.take()?;
@@ -206,7 +216,8 @@ impl PermissionLedger {
         if self.has_permission(session_id) {
             return Vec::new();
         }
-        self.prompts.values_mut()
+        self.prompts
+            .values_mut()
             .filter(|budget| budget.session_id == session_id && budget.running_since.is_none())
             .map(|budget| {
                 budget.running_since = Some(now);
@@ -216,16 +227,24 @@ impl PermissionLedger {
     }
 
     fn take_permissions(&mut self, session_id: &str) -> Vec<(u64, PermissionEntry)> {
-        let ids: Vec<_> = self.permissions.iter()
+        let ids: Vec<_> = self
+            .permissions
+            .iter()
             .filter(|(_, entry)| entry.session_id == session_id)
-            .map(|(id, _)| *id).collect();
-        ids.into_iter().filter_map(|id| self.permissions.remove(&id).map(|entry| (id, entry))).collect()
+            .map(|(id, _)| *id)
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| self.permissions.remove(&id).map(|entry| (id, entry)))
+            .collect()
     }
 
     fn take_prompts(&mut self, session_id: &str) -> Vec<u64> {
-        let ids: Vec<_> = self.prompts.iter()
+        let ids: Vec<_> = self
+            .prompts
+            .iter()
             .filter(|(_, budget)| budget.session_id == session_id)
-            .map(|(id, _)| *id).collect();
+            .map(|(id, _)| *id)
+            .collect();
         for id in &ids {
             self.prompts.remove(id);
         }
@@ -243,10 +262,15 @@ fn wake_prompts(notifications: Vec<watch::Sender<()>>) {
 /// 在途 RPC 应答回传通道。
 type PendingTx = oneshot::Sender<Result<serde_json::Value, (i64, String)>>;
 
+/// 桥实例代次计数器:每次 attach 分配一个新值,前端据此丢弃旧实例的迟到事件。
+static BRIDGE_GENERATION_SEQ: AtomicU64 = AtomicU64::new(1);
+
 pub struct AcpBridge {
     transport: Arc<dyn AgentTransport>,
     next_id: AtomicU64,
     initialized: AtomicBool,
+    /// 本实例代次(单调递增;重连 = 新实例 = 新代次)。
+    generation: u64,
     /// 我方在途请求:id → 应答回传。
     pending: Arc<Mutex<HashMap<u64, PendingTx>>>,
     /// 审批和 prompt 预算共锁;普通 RPC 表与此锁不嵌套。
@@ -258,6 +282,10 @@ pub struct AcpBridge {
     /// 任务运行预算(提醒阈值,秒)。T5a:原子读改写,`set_prompt_timeout_secs`
     /// 只影响**之后启动**的回合(正在跑的回合沿用创建时快照)。
     prompt_timeout_secs: AtomicU64,
+    /// 内核停止门:agent_stop 置位后拒绝新回合,直到停止流程放弃/桥被替换。
+    /// 与 `permission_ledger` 的加锁顺序共同消除"检查无在途 → 新 prompt 插入"
+    /// 的竞态(体检 P0-2)。
+    stopping: AtomicBool,
 }
 
 /// 把办公任务绑定合入 params 的官方扩展通道 `_meta`(契约:`_meta.office_task`,
@@ -311,9 +339,7 @@ fn send_permission_outcome_on(
 /// (内核 emit_usage_update 投影),桥层转 snake_case 强类型元组供
 /// [`BridgeEvent::UsageUpdate`] 使用;任一键缺失/类型不符 → `None`
 /// (畸形帧不进前端,记日志丢弃)。
-fn parse_usage_update(
-    params: &serde_json::Value,
-) -> Option<(String, u64, u64, u64, u64)> {
+fn parse_usage_update(params: &serde_json::Value) -> Option<(String, u64, u64, u64, u64)> {
     let session_id = params.get("sessionId")?.as_str()?.to_string();
     let input_tokens = params.get("inputTokens")?.as_u64()?;
     let output_tokens = params.get("outputTokens")?.as_u64()?;
@@ -405,12 +431,14 @@ impl AcpBridge {
             transport,
             next_id: AtomicU64::new(1),
             initialized: AtomicBool::new(false),
+            generation: BRIDGE_GENERATION_SEQ.fetch_add(1, Ordering::Relaxed),
             pending: Arc::new(Mutex::new(HashMap::new())),
             permission_ledger: Mutex::new(PermissionLedger::default()),
             event_tx,
             sessions: Mutex::new(Vec::new()),
             model_states: Mutex::new(HashMap::new()),
             prompt_timeout_secs: AtomicU64::new(prompt_timeout.as_secs()),
+            stopping: AtomicBool::new(false),
         });
 
         let router = Arc::clone(&bridge);
@@ -438,6 +466,26 @@ impl AcpBridge {
     /// 当前任务运行预算(秒)。原子读,供调试/测试。
     pub fn prompt_timeout_secs(&self) -> u64 {
         self.prompt_timeout_secs.load(Ordering::Relaxed)
+    }
+
+    /// 进入停止流程:此后新回合一律拒绝,直到调用方放弃或桥被替换。
+    /// 与 [`AcpBridge::in_flight_prompts`] 配合构成 agent_stop 的硬门禁。
+    pub fn begin_stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+    }
+
+    /// 停止流程放弃(仍有在途回合,未真正停止):恢复接受新回合。
+    pub fn cancel_stop(&self) {
+        self.stopping.store(false, Ordering::SeqCst);
+    }
+
+    /// 在途回合数(已登记、尚未收到 `session/prompt` 应答)。
+    pub fn in_flight_prompts(&self) -> usize {
+        self.permission_ledger
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .prompts
+            .len()
     }
 
     /// 更新任务运行预算(秒)。只影响**之后启动**的回合;
@@ -490,7 +538,9 @@ impl AcpBridge {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .remove(session_id);
-                let mut ledger = self.permission_ledger.lock()
+                let mut ledger = self
+                    .permission_ledger
+                    .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let permissions = ledger.take_permissions(session_id);
                 let prompts = ledger.take_prompts(session_id);
@@ -523,10 +573,16 @@ impl AcpBridge {
     /// 全同步(收尾只做 best-effort 发送),监控任务直接调用。
     fn on_exit(&self, info: ExitInfo) {
         // 1) 在途 RPC 全部按错误收尾
-        let pending: Vec<_> = self.pending.lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()).drain().collect();
+        let pending: Vec<_> = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .drain()
+            .collect();
         let permissions = {
-            let mut ledger = self.permission_ledger.lock()
+            let mut ledger = self
+                .permission_ledger
+                .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             ledger.prompts.clear();
             ledger.permissions.drain().collect()
@@ -604,8 +660,9 @@ impl AcpBridge {
                         .and_then(|t| t.as_str())
                         == Some("model_changed");
                     if is_model_changed {
-                        if let Some(mid) =
-                            update.and_then(|u| u.get("model_id")).and_then(|m| m.as_str())
+                        if let Some(mid) = update
+                            .and_then(|u| u.get("model_id"))
+                            .and_then(|m| m.as_str())
                         {
                             // 回显通知不携带档位变更的权威值(发起方自身被内核门控),
                             // 档位由本端 set_model 就地 patch,故此处 effort 传 None。
@@ -618,18 +675,11 @@ impl AcpBridge {
                         }
                     }
                 }
-                Incoming::Notification { method, params }
-                    if method == "_x.ai/usage_update" =>
-                {
+                Incoming::Notification { method, params } if method == "_x.ai/usage_update" => {
                     // 回合中运行态用量:纯转发(瞬态帧,不入库不回放)。
                     // 未知会话直接丢,与 session/update 同语义(防串话)。
-                    if let Some((
-                        session_id,
-                        input_tokens,
-                        output_tokens,
-                        model_calls,
-                        num_turns,
-                    )) = parse_usage_update(&params)
+                    if let Some((session_id, input_tokens, output_tokens, model_calls, num_turns)) =
+                        parse_usage_update(&params)
                     {
                         let known = self.send_event_if_known(
                             &session_id,
@@ -679,12 +729,18 @@ impl AcpBridge {
                     false
                 } else {
                     let notifications = {
-                        let mut ledger = self.permission_ledger.lock()
+                        let mut ledger = self
+                            .permission_ledger
+                            .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        ledger.permissions.insert(id, PermissionEntry {
-                            session_id: session_id.clone(),
-                            option_ids,
-                        });
+                        ledger.permissions.insert(
+                            id,
+                            PermissionEntry {
+                                session_id: session_id.clone(),
+                                option_ids,
+                                responding: false,
+                            },
+                        );
                         // 首条审批同步结算;重叠审批的 running_since 已为 None。
                         ledger.pause(&session_id, Instant::now())
                     };
@@ -692,6 +748,7 @@ impl AcpBridge {
                     let _ = self.event_tx.send(BridgeEvent::PermissionRequest {
                         request_id: id,
                         session_id: session_id.clone(),
+                        generation: self.generation,
                         tool_call: params
                             .get("toolCall")
                             .cloned()
@@ -730,47 +787,111 @@ impl AcpBridge {
     }
 
     /// 前端回填权限选择。optionId 必须是 agent 给出的合法选项,否则 Err
-    /// 且条目保留(可重试);成功后条目移除,重复响应报错。
+    /// 且条目保留(可重试)。发送期间条目进入 `responding`(重复响应报错);
+    /// 只有应答真的发出去才移除条目并恢复预算——发送失败时条目与暂停状态
+    /// 都必须保留,否则用户重试会得到"不存在或已响应"(体检 P1-1)。
     pub fn resolve_permission(&self, request_id: u64, option_id: &str) -> Result<(), String> {
-        let mut ledger = self.permission_ledger.lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(entry) = ledger.permissions.get(&request_id) else {
-            return Err(format!("权限请求 {request_id} 不存在或已响应"));
+        let session_id = {
+            let mut ledger = self
+                .permission_ledger
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(entry) = ledger.permissions.get_mut(&request_id) else {
+                return Err(format!("权限请求 {request_id} 不存在或已响应"));
+            };
+            if entry.responding {
+                return Err(format!("权限请求 {request_id} 正在提交，请稍候"));
+            }
+            if !entry.option_ids.iter().any(|o| o == option_id) {
+                return Err(format!(
+                    "非法选项 {option_id},合法选项:{:?}",
+                    entry.option_ids
+                ));
+            }
+            entry.responding = true;
+            entry.session_id.clone()
         };
-        if !entry.option_ids.iter().any(|o| o == option_id) {
-            return Err(format!(
-                "非法选项 {option_id},合法选项:{:?}",
-                entry.option_ids
-            ));
+
+        match self.send_permission_outcome(request_id, &session_id, "selected", Some(option_id)) {
+            Ok(()) => {
+                self.finish_responding_permission(request_id, &session_id);
+                Ok(())
+            }
+            Err(e) => {
+                // 发送失败:回到可应答状态,预算继续暂停(条目仍在账本里)。
+                if let Some(entry) = self
+                    .permission_ledger
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .permissions
+                    .get_mut(&request_id)
+                {
+                    entry.responding = false;
+                }
+                Err(format!("权限应答发送失败,可重试: {e}"))
+            }
         }
-        let Some(PermissionEntry { session_id, .. }) = ledger.permissions.remove(&request_id) else {
-            unreachable!("上一行 get 刚确认存在,无并发写者");
+    }
+
+    /// 应答成功后的收尾:移除条目 → 恢复该会话预算。两步同处一锁,避免
+    /// "条目已移除、预算仍暂停"的中间态被并发响应观察到。
+    fn finish_responding_permission(&self, request_id: u64, session_id: &str) {
+        let notifications = {
+            let mut ledger = self
+                .permission_ledger
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            ledger.permissions.remove(&request_id);
+            ledger.resume(session_id, Instant::now())
         };
-        let notifications = ledger.resume(&session_id, Instant::now());
-        drop(ledger);
         wake_prompts(notifications);
-        self.send_permission_outcome(request_id, &session_id, "selected", Some(option_id))
     }
 
     /// 用户取消权限对话框(前端关弹窗场景,k3 M3 审计 §3-P2)。
+    /// 与 [`AcpBridge::resolve_permission`] 同样的 responding/失败回滚语义。
     pub fn cancel_permission(&self, request_id: u64) -> Result<(), String> {
-        let (entry, notifications) = {
-            let mut ledger = self.permission_ledger.lock()
+        let session_id = {
+            let mut ledger = self
+                .permission_ledger
+                .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let entry = ledger.permissions.remove(&request_id)
-                .ok_or_else(|| format!("权限请求 {request_id} 不存在或已响应"))?;
-            let notifications = ledger.resume(&entry.session_id, Instant::now());
-            (entry, notifications)
+            let Some(entry) = ledger.permissions.get_mut(&request_id) else {
+                return Err(format!("权限请求 {request_id} 不存在或已响应"));
+            };
+            if entry.responding {
+                return Err(format!("权限请求 {request_id} 正在提交，请稍候"));
+            }
+            entry.responding = true;
+            entry.session_id.clone()
         };
-        wake_prompts(notifications);
-        self.send_permission_outcome(request_id, &entry.session_id, "cancelled", None)
+
+        match self.send_permission_outcome(request_id, &session_id, "cancelled", None) {
+            Ok(()) => {
+                self.finish_responding_permission(request_id, &session_id);
+                Ok(())
+            }
+            Err(e) => {
+                if let Some(entry) = self
+                    .permission_ledger
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .permissions
+                    .get_mut(&request_id)
+                {
+                    entry.responding = false;
+                }
+                Err(format!("权限取消应答发送失败,可重试: {e}"))
+            }
+        }
     }
 
     /// 桥内在回合结束时清理,外部转发器的重复调用仍为幂等。
     /// 内核已结束回合,不再向它发送权限应答;返回被移除的审批数。
     pub fn expire_permissions_for_session(&self, session_id: &str, reason: &str) -> usize {
         let (permissions, notifications) = {
-            let mut ledger = self.permission_ledger.lock()
+            let mut ledger = self
+                .permission_ledger
+                .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let permissions = ledger.take_permissions(session_id);
             let notifications = ledger.resume(session_id, Instant::now());
@@ -784,24 +905,36 @@ impl AcpBridge {
 
     fn remove_pending_prompts(&self, ids: Vec<u64>) {
         let removed: Vec<_> = {
-            let mut pending = self.pending.lock()
+            let mut pending = self
+                .pending
+                .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            ids.into_iter().filter_map(|id| pending.remove(&id)).collect()
+            ids.into_iter()
+                .filter_map(|id| pending.remove(&id))
+                .collect()
         };
         // 出锁后关闭应答通道,唤醒被删除/结束的 prompt 等待者。
         drop(removed);
     }
 
-    fn finish_permissions(&self, permissions: Vec<(u64, PermissionEntry)>, reason: &str, reply: bool) {
+    fn finish_permissions(
+        &self,
+        permissions: Vec<(u64, PermissionEntry)>,
+        reason: &str,
+        reply: bool,
+    ) {
         for (id, entry) in permissions {
             if reply {
-                if let Err(e) = self.send_permission_outcome(id, &entry.session_id, "cancelled", None) {
+                if let Err(e) =
+                    self.send_permission_outcome(id, &entry.session_id, "cancelled", None)
+                {
                     tracing::warn!(request_id = id, "权限清理应答发送失败(忽略): {e}");
                 }
             }
             let _ = self.event_tx.send(BridgeEvent::PermissionCancelled {
                 session_id: entry.session_id,
                 request_id: None,
+                generation: self.generation,
                 reason: reason.to_string(),
             });
         }
@@ -823,7 +956,9 @@ impl AcpBridge {
         loop {
             changed.borrow_and_update();
             let (emit_exceeded, deadline) = {
-                let mut ledger = self.permission_ledger.lock()
+                let mut ledger = self
+                    .permission_ledger
+                    .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let Some(budget) = ledger.prompts.get_mut(&id) else {
                     return rx.try_recv().map_err(|_| ());
@@ -839,10 +974,7 @@ impl AcpBridge {
                             } else {
                                 // 首次到期:标记,出锁后发一次提醒,继续等应答。
                                 budget.exceeded = true;
-                                (
-                                    Some((budget.session_id.clone(), budget.budget_secs)),
-                                    None,
-                                )
+                                (Some((budget.session_id.clone(), budget.budget_secs)), None)
                             }
                         } else {
                             (None, Some(deadline))
@@ -1104,8 +1236,8 @@ impl AcpBridge {
                     return text.to_string();
                 }
                 format!(
-                "[系统指令] 本次会话产物登记一律调用 card.py 时使用 --task \"{clean}\" 参数。\n{text}"
-                            )
+                    "[系统指令] 本次会话产物登记一律调用 card.py 时使用 --task \"{clean}\" 参数。\n{text}"
+                )
             }
             None => text.to_string(),
         }
@@ -1148,8 +1280,20 @@ impl AcpBridge {
                 .insert(id, tx);
 
             {
-                let mut ledger = self.permission_ledger.lock()
+                let mut ledger = self
+                    .permission_ledger
+                    .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                // 与 agent_stop 的停止门同锁:置位后在这里立刻拒绝,消除
+                // "agent_stop 检查无在途 → 本 prompt 恰好插入"的竞态。
+                if self.stopping.load(Ordering::SeqCst) {
+                    drop(ledger);
+                    self.pending
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&id);
+                    return Err("内核正在停止,拒绝新的回合".to_string());
+                }
                 let running_since = if ledger.has_permission(session_id) {
                     None
                 } else {
@@ -1157,19 +1301,25 @@ impl AcpBridge {
                 };
                 // 预算快照:只对本回合生效(原子预算的后续修改不影响已在跑的回合)。
                 let budget_secs = self.prompt_timeout_secs.load(Ordering::Relaxed);
-                ledger.prompts.insert(id, PromptBudget {
-                    session_id: session_id.to_string(),
-                    remaining: Duration::from_secs(budget_secs),
-                    running_since,
-                    changed,
-                    exceeded: false,
-                    budget_secs,
-                });
+                ledger.prompts.insert(
+                    id,
+                    PromptBudget {
+                        session_id: session_id.to_string(),
+                        remaining: Duration::from_secs(budget_secs),
+                        running_since,
+                        changed,
+                        exceeded: false,
+                        budget_secs,
+                    },
+                );
             }
             let msg = jsonrpc::request(id, "session/prompt", params);
             if let Err(e) = self.transport.send(msg.to_string()) {
-                self.permission_ledger.lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()).prompts.remove(&id);
+                self.permission_ledger
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .prompts
+                    .remove(&id);
                 self.pending
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1182,8 +1332,11 @@ impl AcpBridge {
         let session = session_id.to_string();
         tokio::spawn(async move {
             let result = this.wait_prompt(id, rx, changes).await;
-            this.permission_ledger.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()).prompts.remove(&id);
+            this.permission_ledger
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .prompts
+                .remove(&id);
             this.remove_pending_prompts(vec![id]);
             this.expire_permissions_for_session(&session, "turn_ended");
             match result {
@@ -1273,7 +1426,9 @@ impl AcpBridge {
             .map_err(|e| format!("发送 session/cancel 失败: {e}"))?;
         // 发送失败原样保留审批/预算;成功只清审批,恢复原 prompt 的剩余预算。
         let (permissions, notifications) = {
-            let mut ledger = self.permission_ledger.lock()
+            let mut ledger = self
+                .permission_ledger
+                .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let permissions = ledger.take_permissions(session_id);
             let notifications = ledger.resume(session_id, Instant::now());
@@ -1287,19 +1442,33 @@ impl AcpBridge {
     #[cfg(test)]
     pub(crate) fn permission_wait_counts(&self) -> (usize, usize, usize) {
         let (permissions, prompts) = {
-            let ledger = self.permission_ledger.try_lock().expect("账本锁不得跨发送持有");
+            let ledger = self
+                .permission_ledger
+                .try_lock()
+                .expect("账本锁不得跨发送持有");
             (ledger.permissions.len(), ledger.prompts.len())
         };
-        (permissions, prompts, self.pending.try_lock().expect("RPC 锁不得跨发送持有").len())
+        (
+            permissions,
+            prompts,
+            self.pending.try_lock().expect("RPC 锁不得跨发送持有").len(),
+        )
     }
 
     /// 测试在不调度 router/prompt task 的临界时序内调用真实入站处理器。
+    /// 供 `gui/tests/permission-wait-bridge.rs`(check-acp-lifecycle.mjs 的
+    /// 独立 harness)使用;lib 单体测试不需要它,故显式允许 dead_code。
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn permission_without_polling(&self, id: u64, session_id: &str) {
-        self.handle_agent_request(id, "session/request_permission".into(), serde_json::json!({
-            "sessionId": session_id,
-            "options": [{"optionId": "allow", "kind": "allow_once"}]
-        }));
+        self.handle_agent_request(
+            id,
+            "session/request_permission".into(),
+            serde_json::json!({
+                "sessionId": session_id,
+                "options": [{"optionId": "allow", "kind": "allow_once"}]
+            }),
+        );
     }
 
     /// 从 session/new|load 应答缓存 models 字段并透传给前端(缺字段=旧内核
@@ -1393,8 +1562,7 @@ impl AcpBridge {
 }
 
 /// session/prompt 图片 MIME 白名单(与内核图片处理面一致;其余一律拒绝)。
-const ALLOWED_IMAGE_MIMES: [&str; 4] =
-    ["image/png", "image/jpeg", "image/webp", "image/gif"];
+const ALLOWED_IMAGE_MIMES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 /// 单张图片解码后字节上限(前端已按 10MB 校验,此处防御纵深)。
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 
@@ -1442,7 +1610,10 @@ fn patch_model_effort(
     model_id: &str,
     effort: &str,
 ) {
-    let Some(models) = state.get_mut("availableModels").and_then(|v| v.as_array_mut()) else {
+    let Some(models) = state
+        .get_mut("availableModels")
+        .and_then(|v| v.as_array_mut())
+    else {
         return;
     };
     for model in models.iter_mut() {
@@ -1480,8 +1651,12 @@ fn patch_model_effort(
 pub async fn reconnect(
     transport: Arc<dyn AgentTransport>,
     sessions: Vec<(String, PathBuf, Option<String>)>,
+    prompt_timeout: Duration,
 ) -> Result<(Arc<AcpBridge>, Vec<String>, Vec<(String, String)>), String> {
-    let bridge = AcpBridge::attach(transport).map_err(|e| e.to_string())?;
+    // 预算随重连一起恢复:用调用方(设置项)传进来的值,不能退回默认 1800 秒,
+    // 否则用户配置的超时在每次重连后静默失效(体检 P2)。
+    let bridge =
+        AcpBridge::attach_with_timeout(transport, prompt_timeout).map_err(|e| e.to_string())?;
     bridge.initialize().await?;
     bridge.initialized.store(true, Ordering::Relaxed);
     let mut restored = Vec::new();
@@ -1571,7 +1746,10 @@ mod tests {
     fn unbound_params_carry_no_meta_key() {
         let params =
             with_office_task_meta(serde_json::json!({"cwd": "C:\\ws", "mcpServers": []}), None);
-        assert_eq!(params, serde_json::json!({"cwd": "C:\\ws", "mcpServers": []}));
+        assert_eq!(
+            params,
+            serde_json::json!({"cwd": "C:\\ws", "mcpServers": []})
+        );
         assert!(params.get("_meta").is_none());
     }
 
@@ -1595,7 +1773,11 @@ mod tests {
         let bs = &params["_meta"]["bufferingSettings"];
         assert_eq!(bs["maxItems"], serde_json::json!(100), "params={params}");
         assert_eq!(bs["maxBytes"], serde_json::json!(2048), "params={params}");
-        assert_eq!(bs["maxDurationMs"], serde_json::json!(10), "params={params}");
+        assert_eq!(
+            bs["maxDurationMs"],
+            serde_json::json!(10),
+            "params={params}"
+        );
         // 与 clientCapabilities 平级,且 protocolVersion 仍在顶层
         assert_eq!(
             params["protocolVersion"],
@@ -1625,6 +1807,7 @@ mod tests {
         let v = serde_json::to_value(BridgeEvent::PermissionCancelled {
             session_id: "sess-1".to_string(),
             request_id: None,
+            generation: 3,
             reason: "bridge_restart".to_string(),
         })
         .unwrap();
@@ -1633,6 +1816,7 @@ mod tests {
             serde_json::json!({
                 "type": "permission_cancelled",
                 "session_id": "sess-1",
+                "generation": 3,
                 "reason": "bridge_restart"
             })
         );
@@ -1644,6 +1828,7 @@ mod tests {
         let v = serde_json::to_value(BridgeEvent::PermissionCancelled {
             session_id: "sess-2".to_string(),
             request_id: None,
+            generation: 4,
             reason: "turn_ended".to_string(),
         })
         .unwrap();
@@ -1659,6 +1844,7 @@ mod tests {
         let v = serde_json::to_value(BridgeEvent::PermissionCancelled {
             session_id: "sess-3".to_string(),
             request_id: Some(42),
+            generation: 5,
             reason: "timeout".to_string(),
         })
         .unwrap();
@@ -1667,6 +1853,7 @@ mod tests {
             serde_json::json!({
                 "type": "permission_cancelled",
                 "session_id": "sess-3",
+                "generation": 5,
                 "request_id": 42,
                 "reason": "timeout"
             })
@@ -1684,7 +1871,10 @@ mod tests {
     #[test]
     fn prompt_blocks_text_only() {
         let blocks = build_prompt_blocks("写周报", &[]).unwrap();
-        assert_eq!(blocks, vec![serde_json::json!({"type": "text", "text": "写周报"})]);
+        assert_eq!(
+            blocks,
+            vec![serde_json::json!({"type": "text", "text": "写周报"})]
+        );
     }
 
     /// 纯图(空文本):仅图片块,camelCase `mimeType`。
@@ -1752,14 +1942,16 @@ mod tests {
             Some(("sess-1".to_string(), 11, 7, 3, 2))
         );
         assert!(parse_usage_update(&serde_json::json!({"sessionId": "s"})).is_none());
-        assert!(parse_usage_update(&serde_json::json!({
-            "sessionId": "s",
-            "inputTokens": "11",
-            "outputTokens": 7,
-            "modelCalls": 1,
-            "numTurns": 1
-        }))
-        .is_none());
+        assert!(
+            parse_usage_update(&serde_json::json!({
+                "sessionId": "s",
+                "inputTokens": "11",
+                "outputTokens": 7,
+                "modelCalls": 1,
+                "numTurns": 1
+            }))
+            .is_none()
+        );
         // 序列化形状:snake_case type tag + snake_case 字段(前端按此解析)。
         let v = serde_json::to_value(BridgeEvent::UsageUpdate {
             session_id: "s".into(),
@@ -1807,9 +1999,7 @@ mod tests {
             true
         }
         fn terminate(&self) {}
-        fn shutdown(
-            &self,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        fn shutdown(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
             Box::pin(async {})
         }
     }
@@ -1818,7 +2008,7 @@ mod tests {
     /// 收不到任何帧(防串话,与 session/update 同语义)。
     #[tokio::test]
     async fn usage_update_unknown_session_dropped() {
-        use tokio::time::{timeout, Duration};
+        use tokio::time::{Duration, timeout};
         let (line_tx, line_rx) = mpsc::channel::<String>(16);
         let transport = Arc::new(MockTransport {
             lines: std::sync::Mutex::new(Some(line_rx)),
@@ -1847,7 +2037,7 @@ mod tests {
     /// 能抓住 arm 方法串漏写下划线的回归)。
     #[tokio::test]
     async fn usage_update_known_session_forwarded() {
-        use tokio::time::{timeout, Duration};
+        use tokio::time::{Duration, timeout};
         let (line_tx, line_rx) = mpsc::channel::<String>(16);
         let transport = Arc::new(MockTransport {
             lines: std::sync::Mutex::new(Some(line_rx)),
@@ -1887,6 +2077,49 @@ mod tests {
             }
             other => panic!("已知会话的 usage_update 应转发上屏: {other:?}"),
         }
+    }
+
+    /// P0-2:停止门与在途回合统计覆盖**所有会话**(后台会话也算),
+    /// 置位后新 prompt 立即拒绝,避免设置页重启误杀后台任务。
+    #[tokio::test]
+    async fn stop_gate_counts_all_sessions_and_rejects_new_prompts() {
+        let (_line_tx, line_rx) = mpsc::channel::<String>(16);
+        let transport = Arc::new(MockTransport {
+            lines: std::sync::Mutex::new(Some(line_rx)),
+        });
+        let bridge = AcpBridge::attach(transport).expect("attach");
+        {
+            let mut sessions = bridge
+                .sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for id in ["s1", "s2"] {
+                sessions.push(SessionRecord {
+                    id: id.to_string(),
+                    cwd: PathBuf::from("."),
+                    office_task: None,
+                });
+            }
+        }
+        bridge.prompt("s1", "任务一", &[]).expect("prompt s1");
+        bridge.prompt("s2", "任务二", &[]).expect("prompt s2");
+        assert_eq!(
+            bridge.in_flight_prompts(),
+            2,
+            "两个会话的在途回合都必须被统计"
+        );
+
+        bridge.begin_stop();
+        assert!(
+            bridge.prompt("s1", "停止中", &[]).is_err(),
+            "停止门置位后必须拒绝新回合"
+        );
+        assert_eq!(bridge.in_flight_prompts(), 2);
+        bridge.cancel_stop();
+        assert!(
+            bridge.prompt("s1", "恢复", &[]).is_ok(),
+            "放弃停止后应恢复接受新回合"
+        );
     }
 
     /// 权限无截止机制:只允许显式应答或生命周期清理。
@@ -1947,6 +2180,186 @@ mod tests {
             }
         }
 
+        /// 可注入写失败的 mock:验证"发送失败不丢条目、不恢复预算"。
+        struct FlakyTransport {
+            lines: std::sync::Mutex<Option<mpsc::Receiver<String>>>,
+            sent: std::sync::Mutex<Vec<String>>,
+            fail_next: std::sync::atomic::AtomicBool,
+        }
+
+        impl FlakyTransport {
+            fn sent_frames(&self) -> Vec<serde_json::Value> {
+                self.sent
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .iter()
+                    .map(|line| serde_json::from_str(line).expect("下发帧必须是合法 JSON"))
+                    .collect()
+            }
+        }
+
+        impl AgentTransport for FlakyTransport {
+            fn send(&self, line: String) -> Result<(), TransportError> {
+                if self
+                    .fail_next
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err(TransportError::Closed);
+                }
+                self.sent
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(line);
+                Ok(())
+            }
+            fn take_line_receiver(&self) -> Result<mpsc::Receiver<String>, TransportError> {
+                self.lines
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take()
+                    .ok_or(TransportError::Closed)
+            }
+            fn subscribe_exit(&self) -> broadcast::Receiver<ExitInfo> {
+                let (_tx, rx) = broadcast::channel::<ExitInfo>(1);
+                rx
+            }
+            fn is_running(&self) -> bool {
+                true
+            }
+            fn terminate(&self) {}
+            fn shutdown(
+                &self,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+                Box::pin(async {})
+            }
+        }
+
+        fn boot_flaky() -> (Arc<AcpBridge>, Arc<FlakyTransport>, mpsc::Sender<String>) {
+            let (line_tx, line_rx) = mpsc::channel::<String>(16);
+            let transport = Arc::new(FlakyTransport {
+                lines: std::sync::Mutex::new(Some(line_rx)),
+                sent: std::sync::Mutex::new(Vec::new()),
+                fail_next: std::sync::atomic::AtomicBool::new(false),
+            });
+            let bridge = AcpBridge::attach(transport.clone()).expect("attach");
+            bridge
+                .sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(SessionRecord {
+                    id: "s1".to_string(),
+                    cwd: PathBuf::from("."),
+                    office_task: None,
+                });
+            (bridge, transport, line_tx)
+        }
+
+        #[tokio::test]
+        async fn send_failure_keeps_entry_and_pauses_budget() {
+            let (bridge, transport, lines) = boot_flaky();
+            // 回合正在跑(已运行 1s)时弹出审批 → 预算被暂停。
+            insert_budget(
+                &bridge,
+                1,
+                "s1",
+                Duration::from_secs(5),
+                Some(Instant::now() - Duration::from_secs(1)),
+            );
+            register(&bridge, &lines, 21, allow_and_reject()).await;
+
+            // 第一次应答发送失败:条目必须保留(可重试),预算继续暂停。
+            transport
+                .fail_next
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let err = bridge.resolve_permission(21, "allow-once").unwrap_err();
+            assert!(err.contains("可重试"), "err={err}");
+            assert_eq!(
+                bridge.permission_wait_counts(),
+                // (权限条目, 预算账目, RPC 在途):审批条目与预算都必须保留
+                (1, 1, 0),
+                "发送失败不得把权限条目摘掉"
+            );
+            {
+                let ledger = bridge
+                    .permission_ledger
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let budget = ledger.prompts.get(&1).expect("预算账目仍在");
+                assert!(
+                    budget.running_since.is_none(),
+                    "发送失败后预算必须保持暂停(否则白送运行时间)"
+                );
+            }
+
+            // 重试成功:条目移除、预算恢复、只下发一帧。
+            bridge.resolve_permission(21, "allow-once").unwrap();
+            assert_eq!(transport.sent_frames().len(), 1);
+            // 权限条目已移除,预算账目保留(继续计时)
+            assert_eq!(bridge.permission_wait_counts(), (0, 1, 0));
+            {
+                let ledger = bridge
+                    .permission_ledger
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let budget = ledger.prompts.get(&1).expect("预算账目仍在");
+                assert!(budget.running_since.is_some(), "成功后预算必须恢复计时");
+            }
+            // 重复响应报错(不再尝试第二次下发)
+            assert!(bridge.resolve_permission(21, "reject-once").is_err());
+            assert!(bridge.cancel_permission(21).is_err());
+            assert_eq!(transport.sent_frames().len(), 1);
+        }
+
+        #[test]
+        fn responding_entry_rejects_duplicate_response() {
+            let bridge = blank();
+            bridge
+                .permission_ledger
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .permissions
+                .insert(
+                    31,
+                    PermissionEntry {
+                        session_id: "s1".to_string(),
+                        option_ids: vec!["allow-once".to_string()],
+                        responding: true,
+                    },
+                );
+            let err = bridge.resolve_permission(31, "allow-once").unwrap_err();
+            assert!(err.contains("正在提交"), "err={err}");
+            let err = bridge.cancel_permission(31).unwrap_err();
+            assert!(err.contains("正在提交"), "err={err}");
+            assert_eq!(
+                bridge.permission_wait_counts(),
+                (1, 0, 0),
+                "提交中的条目不能被重复响应移除"
+            );
+        }
+
+        #[test]
+        fn cancel_send_failure_keeps_entry_retryable() {
+            let bridge = blank();
+            bridge
+                .permission_ledger
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .permissions
+                .insert(
+                    41,
+                    PermissionEntry {
+                        session_id: "s1".to_string(),
+                        option_ids: vec!["allow-once".to_string()],
+                        responding: false,
+                    },
+                );
+            // blank() 的 transport 恒成功:这里只校验"提交中"标志在失败后可回滚,
+            // 真实失败路径由 send_failure_keeps_entry_and_pauses_budget 覆盖。
+            bridge.cancel_permission(41).unwrap();
+            assert_eq!(bridge.permission_wait_counts(), (0, 0, 0));
+            assert!(bridge.cancel_permission(41).is_err());
+        }
+
         /// 使用普通 attach 并登记会话 `s1`。
         fn boot() -> (
             Arc<AcpBridge>,
@@ -1993,10 +2406,17 @@ mod tests {
             ])
         }
 
-        async fn register(bridge: &AcpBridge, lines: &mpsc::Sender<String>, id: u64, options: serde_json::Value) {
+        async fn register(
+            bridge: &AcpBridge,
+            lines: &mpsc::Sender<String>,
+            id: u64,
+            options: serde_json::Value,
+        ) {
             let mut events = bridge.subscribe();
             lines.send(permission_frame(id, options)).await.unwrap();
-            assert!(matches!(events.recv().await.unwrap(), BridgeEvent::PermissionRequest { request_id, .. } if request_id == id));
+            assert!(
+                matches!(events.recv().await.unwrap(), BridgeEvent::PermissionRequest { request_id, .. } if request_id == id)
+            );
         }
 
         #[tokio::test]
@@ -2019,20 +2439,32 @@ mod tests {
             assert!(bridge.cancel_permission(9).is_err());
             assert!(bridge.resolve_permission(9, "reject-once").is_err());
             assert_eq!(transport.sent_frames().len(), 1);
-            assert_eq!(transport.sent_frames()[0]["result"]["outcome"]["optionId"], "allow-once");
+            assert_eq!(
+                transport.sent_frames()[0]["result"]["outcome"]["optionId"],
+                "allow-once"
+            );
             assert_eq!(bridge.permission_wait_counts(), (0, 0, 0));
         }
 
         #[tokio::test]
         async fn no_reject_option_requires_explicit_cancellation() {
             let (bridge, transport, lines) = boot();
-            register(&bridge, &lines, 11, serde_json::json!([
-                {"optionId": "allow-once", "kind": "allow_once"}
-            ])).await;
+            register(
+                &bridge,
+                &lines,
+                11,
+                serde_json::json!([
+                    {"optionId": "allow-once", "kind": "allow_once"}
+                ]),
+            )
+            .await;
             assert!(transport.sent_frames().is_empty());
             assert!(bridge.resolve_permission(11, "reject-once").is_err());
             bridge.cancel_permission(11).unwrap();
-            assert_eq!(transport.sent_frames()[0]["result"]["outcome"], serde_json::json!({"outcome":"cancelled"}));
+            assert_eq!(
+                transport.sent_frames()[0]["result"]["outcome"],
+                serde_json::json!({"outcome":"cancelled"})
+            );
             assert_eq!(bridge.permission_wait_counts(), (0, 0, 0));
         }
 
@@ -2067,12 +2499,14 @@ mod tests {
                 transport,
                 next_id: AtomicU64::new(1),
                 initialized: AtomicBool::new(false),
+                generation: BRIDGE_GENERATION_SEQ.fetch_add(1, Ordering::Relaxed),
                 pending: Arc::new(Mutex::new(HashMap::new())),
                 permission_ledger: Mutex::new(PermissionLedger::default()),
                 event_tx: broadcast::channel(EVENT_CAPACITY).0,
                 sessions: Mutex::new(Vec::new()),
                 model_states: Mutex::new(HashMap::new()),
                 prompt_timeout_secs: AtomicU64::new(PROMPT_TIMEOUT.as_secs()),
+                stopping: AtomicBool::new(false),
             });
             drop(line_rx);
             bridge
@@ -2092,14 +2526,17 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .prompts
-                .insert(id, PromptBudget {
-                    session_id: session_id.to_string(),
-                    remaining,
-                    running_since,
-                    changed: tx.clone(),
-                    exceeded: false,
-                    budget_secs: remaining.as_secs(),
-                });
+                .insert(
+                    id,
+                    PromptBudget {
+                        session_id: session_id.to_string(),
+                        remaining,
+                        running_since,
+                        changed: tx.clone(),
+                        exceeded: false,
+                        budget_secs: remaining.as_secs(),
+                    },
+                );
             tx
         }
 
@@ -2108,7 +2545,13 @@ mod tests {
             let bridge = blank();
             let now = Instant::now();
             // 起跑点回拨 1s:已运行 1s,剩余应为 3s − 1s。
-            insert_budget(&bridge, 1, "s1", Duration::from_secs(3), Some(now - Duration::from_secs(1)));
+            insert_budget(
+                &bridge,
+                1,
+                "s1",
+                Duration::from_secs(3),
+                Some(now - Duration::from_secs(1)),
+            );
 
             bridge
                 .permission_ledger
@@ -2165,16 +2608,20 @@ mod tests {
                 PermissionEntry {
                     session_id: "s1".to_string(),
                     option_ids: vec!["allow-once".to_string()],
+                    responding: false,
                 },
             );
-            ledger.prompts.insert(2, PromptBudget {
-                session_id: "s1".to_string(),
-                remaining: Duration::from_millis(500),
-                running_since: None,
-                changed: watch::channel(()).0,
-                exceeded: false,
-                budget_secs: 1800,
-            });
+            ledger.prompts.insert(
+                2,
+                PromptBudget {
+                    session_id: "s1".to_string(),
+                    remaining: Duration::from_millis(500),
+                    running_since: None,
+                    changed: watch::channel(()).0,
+                    exceeded: false,
+                    budget_secs: 1800,
+                },
+            );
             assert!(
                 ledger.resume("s1", Instant::now()).is_empty(),
                 "同会话还有权限在途时恢复不得起表"

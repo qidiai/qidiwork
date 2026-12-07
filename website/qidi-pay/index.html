@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https:; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>充值中心 · QidiWork</title>
+<link rel="stylesheet" href="/assets/pay.css">
+</head>
+<body data-page="index">
+<header class="site-header">
+  <a class="brand" href="/">
+    <span class="brand-mark" aria-hidden="true">Q</span>
+    <span class="brand-text">QidiWork <em>充值中心</em></span>
+  </a>
+</header>
+
+<main class="page">
+  <section id="sessionGate" class="card gate" aria-labelledby="sessionTitle" hidden>
+    <h2 id="sessionTitle">需要重新登录</h2>
+    <p id="sessionMessage" class="hint"></p>
+    <p class="actions">
+      <a class="button primary" href="qidiwork://recharge/return">返回 QidiWork 重新进入</a>
+    </p>
+  </section>
+
+  <section class="wallet" aria-labelledby="walletTitle">
+    <div class="section-head">
+      <h2 id="walletTitle">我的额度</h2>
+      <button id="refreshWallet" class="button ghost small" type="button">刷新额度</button>
+    </div>
+    <div class="credit-grid">
+      <div class="credit">
+        <span class="credit-label">使用量额度</span>
+        <strong id="usageCredits" class="credit-value">—</strong>
+        <span class="credit-unit">credits</span>
+      </div>
+      <div class="credit">
+        <span class="credit-label">项目次数</span>
+        <strong id="projectCredits" class="credit-value">—</strong>
+        <span class="credit-unit">次</span>
+      </div>
+    </div>
+    <p id="walletUpdated" class="muted"></p>
+    <p id="walletError" class="error" role="alert" hidden></p>
+  </section>
+
+  <section id="packagesSection" class="packages-section" aria-labelledby="packagesTitle">
+    <div class="section-head">
+      <h2 id="packagesTitle">选择充值套餐</h2>
+      <span class="tag">沙箱支付</span>
+    </div>
+    <p id="packagesHint" class="muted">正在加载套餐…</p>
+    <p id="packagesError" class="error" role="alert" hidden></p>
+    <p class="actions">
+      <button id="retryPackages" class="button ghost" type="button" hidden>重新加载套餐</button>
+    </p>
+
+    <div id="packages" class="packages">
+      <section class="package-group" data-kind="usage" aria-labelledby="groupUsage">
+        <header>
+          <h3 id="groupUsage">使用量包</h3>
+          <p class="muted">按 credits 计费，适合日常对话与文档处理。</p>
+        </header>
+        <div id="listUsage" class="package-list"></div>
+      </section>
+      <section class="package-group" data-kind="project" aria-labelledby="groupProject">
+        <header>
+          <h3 id="groupProject">项目次数包</h3>
+          <p class="muted">按项目次数计费，适合批量标书与项目交付。</p>
+        </header>
+        <div id="listProject" class="package-list"></div>
+      </section>
+      <section class="package-group" data-kind="combo" aria-labelledby="groupCombo">
+        <header>
+          <h3 id="groupCombo">组合包</h3>
+          <p class="muted">使用量与项目次数同时到账，综合更划算。</p>
+        </header>
+        <div id="listCombo" class="package-list"></div>
+      </section>
+    </div>
+  </section>
+
+  <section id="orderPanel" class="card order" aria-labelledby="orderTitle" hidden>
+    <div class="section-head">
+      <h2 id="orderTitle">订单</h2>
+      <span id="orderStatus" class="status-pill">待支付</span>
+    </div>
+    <dl class="order-meta">
+      <div><dt>订单号</dt><dd id="orderNo">—</dd></div>
+      <div><dt>金额</dt><dd id="orderAmount">—</dd></div>
+    </dl>
+    <p id="orderCredits" class="muted"></p>
+    <p id="orderMessage" class="status" role="status"></p>
+    <p id="orderError" class="error" role="alert" hidden></p>
+
+    <div id="mockPay" class="actions" hidden>
+      <button id="paySuccess" class="button primary" type="button">模拟支付成功</button>
+      <button id="payFailure" class="button ghost" type="button">模拟支付失败</button>
+      <button id="payExpire" class="button ghost" type="button">模拟支付过期</button>
+    </div>
+
+    <div class="actions">
+      <button id="refreshOrder" class="button ghost" type="button" hidden>刷新订单状态</button>
+      <button id="newOrder" class="button ghost" type="button" hidden>重新下单</button>
+      <a id="goSuccess" class="button primary" href="/success" hidden>查看支付结果</a>
+    </div>
+  </section>
+</main>
+
+<footer class="site-footer">
+  <p>当前为沙箱支付环境，不会产生真实扣款。支付与发票问题请回到 QidiWork 联系客服。</p>
+  <p class="muted">会话仅保存在 HttpOnly Cookie 中，本页面不存储任何登录令牌。</p>
+</footer>
+
+<script src="/assets/api.js"></script>
+<script src="/assets/pay.js"></script>
+</body>
+</html>

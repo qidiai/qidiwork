@@ -15,9 +15,13 @@ pub mod office;
 pub mod onboarding;
 pub mod persist;
 pub mod process;
+pub mod project_credit;
+pub mod recharge;
 pub mod settings;
 pub mod skills;
 pub mod skills_package;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod transcript;
 pub mod transport;
 pub mod updater;
@@ -35,11 +39,17 @@ pub fn run() -> i32 {
         // 目录选择对话框(前端 plugin-dialog 的 open 命令)
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            // 第二实例携带 qidiwork:// 深链启动时,single-instance 的 deep-link
+            // feature 已把 URL 转发给本实例的 deep-link 插件并发出
+            // `deep-link://new-url`;这里只负责把窗口拉回前台。
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.show();
                 let _ = window.set_focus();
             }
         }))
+        // 充值回跳深链(qidiwork://recharge/return?order_id=...):协议由安装包
+        // 注册,开发态在 setup 里 register_all 兜底。
+        .plugin(tauri_plugin_deep_link::init())
         .invoke_handler(tauri::generate_handler![
             app_version,
             commands::agent_start,
@@ -83,12 +93,16 @@ pub fn run() -> i32 {
             commands::bid_export_md,
             commands::bid_health_report,
             commands::bid_health_authorize,
+            commands::bid_health_revoke_authorization,
             transcript::session_transcript_tail,
             transcript::session_transcript_earlier,
             transcript::session_summary,
             auth::auth_status,
             auth::auth_login,
             auth::auth_logout,
+            recharge::recharge_wallet,
+            recharge::recharge_refresh,
+            recharge::recharge_checkout,
             onboarding::server_models,
             onboarding::check_onboarding_auth,
             onboarding::onboarding_marker_read,
@@ -96,11 +110,22 @@ pub fn run() -> i32 {
             updater::check_gui_update,
             commands::download_gui_update,
             commands::run_downloaded_update,
+            commands::open_release_page,
             diag::export_diag
         ])
         .setup(|app| {
             logging::init(app.path().app_log_dir().ok());
             tracing::info!(version = env!("CARGO_PKG_VERSION"), "QidiWork GUI 启动");
+            // 深链协议:安装包会写注册表;开发态(cargo run)未经过安装器,
+            // 这里再注册一次,保证本地 E2E 能直接回跳。失败仅告警。
+            #[cfg(desktop)]
+            {
+                use tauri_plugin_deep_link::DeepLinkExt as _;
+                match app.deep_link().register_all() {
+                    Ok(()) => tracing::info!("深链协议 qidiwork:// 已注册"),
+                    Err(e) => tracing::warn!(error = %e, "深链协议注册失败(开发态可忽略)"),
+                }
+            }
             // 首启自动释放内置技能到 ~/.qidi/skills/(幂等:已有技能整组跳过;
             // 失败仅告警,不阻断启动)
             if let Some(home) = app.path().home_dir().ok() {

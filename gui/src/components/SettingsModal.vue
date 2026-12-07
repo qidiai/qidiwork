@@ -1,8 +1,8 @@
 <script setup lang="ts">
 // 设置弹窗(方案 v2 P2 发布阻塞项的最小实现):
 // 默认模型下拉([model.*] 中选择)+ 该模型 API key(可选,留空不改)。
-// 保存后内核需重启生效:「保存并重启内核」直接 agent_stop,
-// 下一条任务发送时 session_start 自动以新配置重启。
+// 保存后内核需重启生效:「保存并重启内核」直接 agent_stop;仅保存不会自动
+// 重启,必须由用户点重启按钮(或重启应用)才应用新配置(体检 P1-11)。
 import { computed, onMounted, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import {
@@ -15,6 +15,7 @@ import {
 } from "../composables/useSettings";
 import { pushSystem, useAgentState } from "../composables/useAgent";
 import { useAuth } from "../composables/useAuth";
+import { openRecharge } from "../composables/useRecharge";
 
 const emit = defineEmits<{ close: [] }>();
 
@@ -281,14 +282,14 @@ async function runUpdate(): Promise<void> {
   }
 }
 
-// 用与登录链接一致的 opener 方式打开下载页。
+// 更新失败时的回退:只打开**后端固定的**官方发布页。
+// 不得把清单里的原始 URL 交给 opener——被篡改的清单可返回 file:/自定义协议,
+// 绕过应用内 SHA-256/Ed25519/登记簿校验(体检 P0-5)。
 async function openUpdateUrl(): Promise<void> {
-  if (!update.value?.url) return;
   try {
-    const { openUrl } = await import("@tauri-apps/plugin-opener");
-    await openUrl(update.value.url);
-  } catch {
-    /* opener 不可用时用户可手动复制 URL */
+    await invoke("open_release_page");
+  } catch (e) {
+    dlError.value = String(e);
   }
 }
 
@@ -349,7 +350,9 @@ async function save(restart: boolean): Promise<void> {
         `默认模型已设为 ${selectedId.value},内核已停止;发送下一条任务时自动以新配置重启。`,
       );
     } else {
-      pushSystem(`默认模型已设为 ${selectedId.value},重启内核后生效。`);
+      pushSystem(
+        `默认模型已设为 ${selectedId.value};需点「保存并重启内核」(或重启应用)后生效。`,
+      );
     }
     emit("close");
   } catch (e) {
@@ -406,7 +409,7 @@ onMounted(() => {
             >
               运行安装程序
             </button>
-            <button class="link-btn" @click.prevent="openUpdateUrl">用浏览器下载</button>
+            <button class="link-btn" @click.prevent="openUpdateUrl">打开发布页</button>
           </div>
           <p v-if="dlPath && !dlVerified" class="update-warn">
             ⚠ 此安装包未通过签名校验，不能运行。
@@ -477,6 +480,13 @@ onMounted(() => {
               <button class="btn primary" @click="startLogin">登录 QIDI 账号</button>
             </div>
           </template>
+
+          <!-- 充值入口:弹窗由 App.vue 统一渲染,这里只打开并关闭设置 -->
+          <div class="create-actions">
+            <button class="btn ghost" @click="emit('close'); openRecharge()">
+              💳 充值 / 查看额度
+            </button>
+          </div>
         </div>
 
         <!-- 授权程度(T3):三档,点击即保存,失败回滚并提示 -->
@@ -589,7 +599,7 @@ onMounted(() => {
         </template>
 
         <p class="field-hint">
-          内核在启动时读取配置:「保存并重启内核」立即生效;仅保存则下一条任务发送时自动重启生效。
+          内核在启动时读取配置:「保存并重启内核」立即生效;仅保存不会自动重启,需再点该按钮或重启应用。
         </p>
       </div>
 

@@ -143,21 +143,21 @@ async fn permission_roundtrip_allow_and_deny() {
     let session = bridge.new_session(PathBuf::from("."), None).await.unwrap();
     let mut rx = bridge.subscribe();
 
-    // allow 路径
+    // allow 路径（选项 id 必须与内核/ mock agent 逐字一致：allow-once）
     bridge.prompt(&session, "需要权限:写文件", &[]).unwrap();
     let ev = next_event(&mut rx).await;
     let BridgeEvent::PermissionRequest { request_id, .. } = ev else {
         panic!("应先收到权限请求,实际 {ev:?}");
     };
-    bridge.resolve_permission(request_id, "allow").unwrap();
+    bridge.resolve_permission(request_id, "allow-once").unwrap();
     let events = collect_until_turn_completed(&mut rx, &session).await;
     let texts = update_texts(&events, &session);
     assert!(
-        texts.iter().any(|t| t.contains("已授权:allow")),
+        texts.iter().any(|t| t.contains("已授权:allow-once")),
         "texts={texts:?}"
     );
     // 重复响应应报错(幂等保护)
-    assert!(bridge.resolve_permission(request_id, "allow").is_err());
+    assert!(bridge.resolve_permission(request_id, "allow-once").is_err());
 
     // deny 路径
     bridge.prompt(&session, "需要权限:删文件", &[]).unwrap();
@@ -165,7 +165,7 @@ async fn permission_roundtrip_allow_and_deny() {
     let BridgeEvent::PermissionRequest { request_id, .. } = ev else {
         panic!("第二次权限请求缺失");
     };
-    bridge.resolve_permission(request_id, "deny").unwrap();
+    bridge.resolve_permission(request_id, "reject-once").unwrap();
     let events = collect_until_turn_completed(&mut rx, &session).await;
     let Some(BridgeEvent::TurnCompleted { stop_reason, .. }) = events
         .iter()
@@ -219,6 +219,8 @@ async fn reconnect_restores_sessions_and_reports_lost() {
             (session.clone(), PathBuf::from("."), None),
             ("lost".to_string(), PathBuf::from("."), None),
         ],
+        // 与生产一致:重连沿用调用方给定的预算
+        std::time::Duration::from_secs(600),
     )
     .await
     .expect("reconnect 失败");
@@ -306,12 +308,12 @@ async fn resolve_rejects_unknown_option_but_keeps_entry() {
     };
     // 非法选项:拒绝且条目保留(可重试)
     assert!(bridge.resolve_permission(request_id, "bogus").is_err());
-    // 合法选项随后成功
-    bridge.resolve_permission(request_id, "allow").unwrap();
+    // 合法选项随后成功（与内核/ mock agent 一致的 optionId）
+    bridge.resolve_permission(request_id, "allow-once").unwrap();
     let events = collect_until_turn_completed(&mut rx, &session).await;
     let texts = update_texts(&events, &session);
     assert!(
-        texts.iter().any(|t| t.contains("已授权:allow")),
+        texts.iter().any(|t| t.contains("已授权:allow-once")),
         "texts={texts:?}"
     );
     transport.shutdown().await;
@@ -345,14 +347,19 @@ async fn cancel_permission_completes_roundtrip_once() {
 async fn notify_methods_emit_after_subscribe() {
     let transport = AgentProcess::spawn(mock_cfg()).await.unwrap();
     let bridge = AcpBridge::attach(transport.clone()).unwrap();
+    bridge.ensure_initialized().await.unwrap();
+    // 生产侧 known-session 守卫不放宽：只有已登记会话的通知会被广播，
+    // 因此这里先建两个真实会话（早于 subscribe，其建会话事件不会进入本 rx）。
+    let s1 = bridge.new_session(PathBuf::from("."), None).await.unwrap();
+    let s2 = bridge.new_session(PathBuf::from("."), None).await.unwrap();
     let mut rx = bridge.subscribe();
 
-    bridge.notify_session_restored("s1");
-    bridge.notify_session_restore_failed("s2", "e");
+    bridge.notify_session_restored(&s1);
+    bridge.notify_session_restore_failed(&s2, "e");
 
     let first = next_event(&mut rx).await;
     assert!(
-        matches!(&first, BridgeEvent::SessionRestored { session_id } if session_id == "s1"),
+        matches!(&first, BridgeEvent::SessionRestored { session_id } if session_id == &s1),
         "first={first:?}"
     );
     let second = next_event(&mut rx).await;
@@ -360,9 +367,19 @@ async fn notify_methods_emit_after_subscribe() {
         matches!(
             &second,
             BridgeEvent::SessionRestoreFailed { session_id, error }
-                if session_id == "s2" && error == "e"
+                if session_id == &s2 && error == "e"
         ),
         "second={second:?}"
     );
+
+    // 守卫仍在：未登记会话的恢复通知必须被抑制（不发事件）。
+    bridge.notify_session_restored("ghost-session");
+    bridge.notify_queue_lagged(1);
+    let third = next_event(&mut rx).await;
+    assert!(
+        matches!(&third, BridgeEvent::QueueLagged { dropped: 1 }),
+        "未登记会话不应广播 SessionRestored，third={third:?}"
+    );
+
     transport.shutdown().await;
 }

@@ -10,12 +10,13 @@
 
 use std::path::Path;
 
-use super::docx::{drawing_run, emu_from_cm, escape_xml, image_size_px, DocxPackage};
+use super::docx::{DocxPackage, drawing_run, emu_from_cm, escape_xml, image_size_px};
+use super::markdown::strip_html_comments;
 use super::model::{
-    days_from_ymd, ymd_from_days, BidExportRequest, Block, CaptionMode, DocStyle, FigureBlock,
-    FigureItem, FigureLayout, FillStats, GanttBlock,
+    BidExportRequest, Block, CaptionMode, DocStyle, FigureBlock, FigureItem, FigureLayout,
+    FillStats, GanttBlock, days_from_ymd, ymd_from_days,
 };
-use super::template::{apply_edits, content, find, index_sdt, SdtRange};
+use super::template::{SdtRange, apply_edits, content, find, index_sdt};
 use super::template_gen::{
     ALL_TAGS, TAG_CHAPTER, TAG_CHAPTER_BODY, TAG_CHAPTER_TITLE, TAG_CHAPTERS, TAG_DOC_TITLE,
     TAG_FIGURE_3UP, TAG_FIGURE_SINGLE, TAG_FIGURE_WIDE, TAG_TABLE_ROWS,
@@ -28,7 +29,8 @@ const TABLE_XML: &str = include_str!("../../../resources/templates/fragments/tab
 const TABLE_ROW_XML: &str = include_str!("../../../resources/templates/fragments/table_row.xml");
 const FIGURE_SINGLE_XML: &str =
     include_str!("../../../resources/templates/fragments/figure_single.xml");
-const FIGURE_WIDE_XML: &str = include_str!("../../../resources/templates/fragments/figure_wide.xml");
+const FIGURE_WIDE_XML: &str =
+    include_str!("../../../resources/templates/fragments/figure_wide.xml");
 const FIGURE_3UP_XML: &str = include_str!("../../../resources/templates/fragments/figure_3up.xml");
 const CAPTION_XML: &str = include_str!("../../../resources/templates/fragments/caption.xml");
 
@@ -96,7 +98,7 @@ pub fn export(req: &BidExportRequest, template: &Path, out: &Path) -> BidResult<
         for block in &chapter.blocks {
             match block {
                 Block::Paragraph { .. } => stats.paragraphs += 1,
-                Block::Heading { .. } => {}          // P1-1：小节标题不计入 paragraphs
+                Block::Heading { .. } => {} // P1-1：小节标题不计入 paragraphs
                 Block::Table { .. } => stats.tables += 1,
                 // P1-5：横道图表不落 BidTableHeader，不计入 tables（与 verify doc.tables 同口径）
                 Block::Gantt(_) => {}
@@ -127,12 +129,24 @@ pub fn export(req: &BidExportRequest, template: &Path, out: &Path) -> BidResult<
         escape_xml(&req.title)
     );
     let mut edits = vec![
-        (doc_title.content_start, doc_title.content_end, doc_title_para),
+        (
+            doc_title.content_start,
+            doc_title.content_end,
+            doc_title_para,
+        ),
         (chapters.content_start, chapters.content_end, chapters_xml),
         (table_rows.block_start, table_rows.block_end, String::new()),
-        (figure_single.block_start, figure_single.block_end, String::new()),
+        (
+            figure_single.block_start,
+            figure_single.block_end,
+            String::new(),
+        ),
         (figure_3up.block_start, figure_3up.block_end, String::new()),
-        (figure_wide.block_start, figure_wide.block_end, String::new()),
+        (
+            figure_wide.block_start,
+            figure_wide.block_end,
+            String::new(),
+        ),
     ];
     let new_xml = apply_edits(&xml, &mut edits)?;
     // 7) 写回 document.xml
@@ -140,7 +154,10 @@ pub fn export(req: &BidExportRequest, template: &Path, out: &Path) -> BidResult<
     // 8) 保存前替换页眉标题（P0b §4.2）
     if pkg.contains("word/header1.xml") {
         let hdr = pkg.text("word/header1.xml")?;
-        pkg.set_text("word/header1.xml", hdr.replace("{{DOC_TITLE}}", &escape_xml(&req.title)));
+        pkg.set_text(
+            "word/header1.xml",
+            hdr.replace("{{DOC_TITLE}}", &escape_xml(&req.title)),
+        );
     }
     // 9) 保存前重写 core.xml（P0c §2：暗标元数据清空）；模板缺该部件时按同规格新建，
     //    否则 doc.metadata_anonymous 会因 core.xml 缺失而必然失败
@@ -177,10 +194,12 @@ fn render_block(
     style: &DocStyle,
 ) -> BidResult<(String, usize)> {
     match block {
+        // 兜底清洗:即使调用方绕过 markdown 解析、直接构造 BidExportRequest,
+        // 体检控制标记(`<!-- 响应: S01 -->` 等)也不得写进交付 DOCX(体检 P1-2)。
         Block::Paragraph { text } => Ok((
             PARAGRAPH_XML
                 .replace("{{STYLE}}", "BidBody")
-                .replace("{{TEXT}}", &escape_xml(text)),
+                .replace("{{TEXT}}", &escape_xml(&strip_html_comments(text))),
             0,
         )),
         // P1-1：小节标题复用段落片段，样式名取 BidTitle{level-1}（level 3..=4 由 validate 保证；
@@ -188,7 +207,7 @@ fn render_block(
         Block::Heading { level, text } => Ok((
             PARAGRAPH_XML
                 .replace("{{STYLE}}", &format!("BidTitle{}", level - 1))
-                .replace("{{TEXT}}", &escape_xml(text)),
+                .replace("{{TEXT}}", &escape_xml(&strip_html_comments(text))),
             0,
         )),
         Block::Table { header, rows } => Ok((render_table(header, rows, style)?, 0)),
@@ -227,7 +246,11 @@ fn render_gantt(gantt: &GanttBlock) -> BidResult<(String, usize)> {
     let min_start = spans.iter().map(|(s, _)| *s).min().ok_or_else(empty_err)?;
     let max_end = spans.iter().map(|(_, e)| *e).max().ok_or_else(empty_err)?;
     let span = max_end - min_start + 1;
-    let bucket_days = if span <= 112 { GANTT_BUCKET_DAYS } else { GANTT_BUCKET_DAYS_WIDE };
+    let bucket_days = if span <= 112 {
+        GANTT_BUCKET_DAYS
+    } else {
+        GANTT_BUCKET_DAYS_WIDE
+    };
     let buckets = (span + bucket_days - 1) / bucket_days;
     if buckets > GANTT_MAX_BUCKETS {
         return Err(BidError::new("横道图跨度过大（>16 个时间桶）"));
@@ -297,9 +320,9 @@ fn render_gantt_row(widths: &[u32], texts: &[String], fills: Option<&[bool]>) ->
     for (i, text) in texts.iter().enumerate() {
         let w = widths.get(i).copied().unwrap_or(0);
         let shd = match fills {
-            Some(f) if f.get(i).copied().unwrap_or(false) => format!(
-                "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{GANTT_BAR_FILL}\"/>"
-            ),
+            Some(f) if f.get(i).copied().unwrap_or(false) => {
+                format!("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{GANTT_BAR_FILL}\"/>")
+            }
             _ => String::new(),
         };
         let run = if text.is_empty() {
@@ -345,7 +368,11 @@ fn render_table(header: &[String], rows: &[Vec<String>], style: &DocStyle) -> Bi
     };
 
     // cant_split：true → <w:cantSplit/>，false → 空串（表头行/数据行一致）
-    let cant_split = if style.table.cant_split { "<w:cantSplit/>" } else { "" };
+    let cant_split = if style.table.cant_split {
+        "<w:cantSplit/>"
+    } else {
+        ""
+    };
     // §7.7 重要 4：单行任一单元格 > 60 字 → 该行不 cantSplit，允许跨页
     //（否则整行被推到下一页，留下大片空白）
     let row_cant_split = |cells: &[String]| {
@@ -511,7 +538,9 @@ fn spread_by_weight(
             if remain == 0 {
                 break;
             }
-            let part = (want * weights[i] / total_weight).max(1).min(remain.unsigned_abs());
+            let part = (want * weights[i] / total_weight)
+                .max(1)
+                .min(remain.unsigned_abs());
             if remain > 0 {
                 let add = part.min(cap.saturating_sub(widths[i]));
                 widths[i] += add;
@@ -544,10 +573,7 @@ fn spread_by_weight(
 /// 全列按权重等比缩放到 `total`（余数逐 twip 摊给前面的列）
 fn scale_to_total(weights: &[u64], sum_w: u64, total: u32) -> Vec<u32> {
     let sum_w = sum_w.max(1);
-    let mut widths: Vec<u64> = weights
-        .iter()
-        .map(|&w| total as u64 * w / sum_w)
-        .collect();
+    let mut widths: Vec<u64> = weights.iter().map(|&w| total as u64 * w / sum_w).collect();
     let assigned: u64 = widths.iter().sum();
     let mut rest = total as i64 - assigned as i64;
     let mut i = 0usize;
@@ -612,7 +638,8 @@ fn render_figure(
                 _ => FIGURE_SINGLE_XML,
             };
             Ok((
-                tpl.replace("{{DRAWING}}", &drawing).replace("{{CAPTION}}", &caption_xml),
+                tpl.replace("{{DRAWING}}", &drawing)
+                    .replace("{{CAPTION}}", &caption_xml),
                 1,
             ))
         }
@@ -706,9 +733,9 @@ fn render_drawing(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-    use super::*;
     use super::super::model::{Chapter, GanttTask};
     use super::super::verify::{self, Expect};
+    use super::*;
     use std::collections::BTreeMap;
 
     const TEMPLATE: &str = "resources/templates/bid-engineering-blue-v1.docx";
@@ -724,13 +751,44 @@ mod tests {
             title: "t".to_string(),
             chapters: vec![Chapter {
                 title: "c".to_string(),
-                blocks: vec![Block::Paragraph { text: body.to_string() }],
+                blocks: vec![Block::Paragraph {
+                    text: body.to_string(),
+                }],
             }],
             output_path: out.to_string_lossy().to_string(),
             style_id: None,
             figure_width_cm: None,
             max_pages: None,
         }
+    }
+
+    /// P1-2 回归:直接构造的段落里带控制标记时,兜底清洗必须保证 DOCX 里没有它们。
+    #[test]
+    fn control_markers_are_stripped_from_docx() {
+        let dir =
+            std::env::temp_dir().join(format!("qidi-bid-control-markers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("markers.docx");
+        let mut req = minimal_req(
+            "流水施工。<!-- 响应: S01 --><!-- 资料: M01 --><!-- 废标: D01 -->",
+            &out,
+        );
+        req.chapters[0].blocks.push(Block::Paragraph {
+            text: "<!-- 资料: M99 -->".to_string(),
+        });
+        export(&req, Path::new(TEMPLATE), &out).unwrap();
+        let pkg = super::super::docx::DocxPackage::open(&out).unwrap();
+        let doc = pkg.text("word/document.xml").unwrap();
+        assert!(!doc.contains("响应:"), "响应标记泄漏到 DOCX");
+        assert!(!doc.contains("资料:"), "资料标记泄漏到 DOCX");
+        assert!(!doc.contains("废标:"), "废标标记泄漏到 DOCX");
+        assert!(!doc.contains("S01"), "评分项编号泄漏到 DOCX");
+        assert!(
+            !doc.contains("M01") && !doc.contains("M99"),
+            "资料编号泄漏到 DOCX"
+        );
+        assert!(doc.contains("流水施工"), "正文必须保留");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 最小样本（§7.1 口径）：2 章 4 段 1 表 1 图 → verify 16 项全过
@@ -783,11 +841,34 @@ mod tests {
         };
 
         let (stats, bytes) = export(&req, Path::new(TEMPLATE), &out).unwrap();
-        assert_eq!((stats.chapters, stats.paragraphs, stats.tables, stats.figures, stats.captions), (2, 4, 1, 1, 1));
+        assert_eq!(
+            (
+                stats.chapters,
+                stats.paragraphs,
+                stats.tables,
+                stats.figures,
+                stats.captions
+            ),
+            (2, 4, 1, 1, 1)
+        );
         assert!(bytes > 0);
-        let report = verify::verify(&out, Some(&Expect { chapters: 2, figures: 1, captions: 1, tables: 1, paragraphs: 4 })).unwrap();
-        let bad: Vec<String> = report.checks.iter().filter(|c| !c.ok)
-            .map(|c| format!("{}:{}", c.name, c.detail)).collect();
+        let report = verify::verify(
+            &out,
+            Some(&Expect {
+                chapters: 2,
+                figures: 1,
+                captions: 1,
+                tables: 1,
+                paragraphs: 4,
+            }),
+        )
+        .unwrap();
+        let bad: Vec<String> = report
+            .checks
+            .iter()
+            .filter(|c| !c.ok)
+            .map(|c| format!("{}:{}", c.name, c.detail))
+            .collect();
         assert!(bad.is_empty(), "不合格 check: {}", bad.join("; "));
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -849,9 +930,17 @@ mod tests {
             chapters: vec![Chapter {
                 title: "第一章 工程概况".to_string(),
                 blocks: vec![
-                    Block::Heading { level: 3, text: "1.1.1 人员".to_string() },
-                    Block::Heading { level: 4, text: "1.1.1.1 班组".to_string() },
-                    Block::Paragraph { text: "正文".to_string() },
+                    Block::Heading {
+                        level: 3,
+                        text: "1.1.1 人员".to_string(),
+                    },
+                    Block::Heading {
+                        level: 4,
+                        text: "1.1.1.1 班组".to_string(),
+                    },
+                    Block::Paragraph {
+                        text: "正文".to_string(),
+                    },
                 ],
             }],
             output_path: out.to_string_lossy().to_string(),
@@ -891,7 +980,10 @@ mod tests {
                 title: "t".to_string(),
                 chapters: vec![Chapter {
                     title: "c".to_string(),
-                    blocks: vec![Block::Heading { level, text: "小节".to_string() }],
+                    blocks: vec![Block::Heading {
+                        level,
+                        text: "小节".to_string(),
+                    }],
                 }],
                 output_path: String::new(),
                 style_id: None,
@@ -912,16 +1004,24 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("qidi-bid-t2c1-miss-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let tpl = dir.join("tpl.docx");
-        let mut pkg = DocxPackage { entries: BTreeMap::new() };
+        let mut pkg = DocxPackage {
+            entries: BTreeMap::new(),
+        };
         pkg.set_text("[Content_Types].xml", "<Types/>".to_string());
         pkg.set_text("_rels/.rels", "<Relationships/>".to_string());
         pkg.set_text("word/document.xml", "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body/></w:document>".to_string());
-        pkg.set_text("word/_rels/document.xml.rels", "<Relationships/>".to_string());
+        pkg.set_text(
+            "word/_rels/document.xml.rels",
+            "<Relationships/>".to_string(),
+        );
         pkg.save(&tpl).unwrap();
 
         let out = dir.join("out.docx");
         let err = export(&minimal_req("b", &out), &tpl, &out).unwrap_err();
-        assert!(err.to_string().contains("模板缺少锚点"), "错误信息不符: {err}");
+        assert!(
+            err.to_string().contains("模板缺少锚点"),
+            "错误信息不符: {err}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -939,9 +1039,21 @@ mod tests {
                 blocks: vec![Block::Figure(FigureBlock {
                     layout: FigureLayout::ThreeUp,
                     items: vec![
-                        FigureItem { path: img.clone(), caption: None, ai: false },
-                        FigureItem { path: img.clone(), caption: None, ai: false },
-                        FigureItem { path: img.clone(), caption: None, ai: false },
+                        FigureItem {
+                            path: img.clone(),
+                            caption: None,
+                            ai: false,
+                        },
+                        FigureItem {
+                            path: img.clone(),
+                            caption: None,
+                            ai: false,
+                        },
+                        FigureItem {
+                            path: img.clone(),
+                            caption: None,
+                            ai: false,
+                        },
                     ],
                     caption: "图1-1 三栏总示意".to_string(),
                     caption_mode: CaptionMode::PerGroup,
@@ -958,8 +1070,16 @@ mod tests {
         assert_eq!((stats.figures, stats.captions), (3, 1));
         let pkg = DocxPackage::open(&out).unwrap();
         let doc = pkg.text("word/document.xml").unwrap();
-        assert_eq!(doc.matches("<w:drawing").count(), 3, "3up 须 3 个 drawing: {doc}");
-        assert_eq!(doc.matches("BidCaption").count(), 1, "per_group 只 1 段图注: {doc}");
+        assert_eq!(
+            doc.matches("<w:drawing").count(),
+            3,
+            "3up 须 3 个 drawing: {doc}"
+        );
+        assert_eq!(
+            doc.matches("BidCaption").count(),
+            1,
+            "per_group 只 1 段图注: {doc}"
+        );
         assert_eq!(doc.matches("<w:tc>").count(), 3, "3up 须 3 个单元格: {doc}");
         assert_eq!(doc.matches("<w:tr>").count(), 1, "3up 须 1 行: {doc}");
         std::fs::remove_dir_all(&dir).unwrap();
@@ -968,7 +1088,8 @@ mod tests {
     /// B2 新测 7：3up per_image 3 图 → <w:drawing>=3、BidCaption=3、<w:tc>=3
     #[test]
     fn three_up_per_image_three_captions() {
-        let dir = std::env::temp_dir().join(format!("qidi-bid-t2c1-3up-cap-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("qidi-bid-t2c1-3up-cap-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let out = dir.join("threeup-cap.docx");
         let img = asset_png();
@@ -979,9 +1100,21 @@ mod tests {
                 blocks: vec![Block::Figure(FigureBlock {
                     layout: FigureLayout::ThreeUp,
                     items: vec![
-                        FigureItem { path: img.clone(), caption: Some("图1-1 甲".to_string()), ai: false },
-                        FigureItem { path: img.clone(), caption: Some("图1-2 乙".to_string()), ai: false },
-                        FigureItem { path: img.clone(), caption: Some("图1-3 丙".to_string()), ai: false },
+                        FigureItem {
+                            path: img.clone(),
+                            caption: Some("图1-1 甲".to_string()),
+                            ai: false,
+                        },
+                        FigureItem {
+                            path: img.clone(),
+                            caption: Some("图1-2 乙".to_string()),
+                            ai: false,
+                        },
+                        FigureItem {
+                            path: img.clone(),
+                            caption: Some("图1-3 丙".to_string()),
+                            ai: false,
+                        },
                     ],
                     caption: String::new(),
                     caption_mode: CaptionMode::PerImage,
@@ -997,8 +1130,16 @@ mod tests {
         export(&req, Path::new(TEMPLATE), &out).unwrap();
         let pkg = DocxPackage::open(&out).unwrap();
         let doc = pkg.text("word/document.xml").unwrap();
-        assert_eq!(doc.matches("<w:drawing").count(), 3, "3 图须 3 个 drawing: {doc}");
-        assert_eq!(doc.matches("BidCaption").count(), 3, "per_image 须 3 段图注: {doc}");
+        assert_eq!(
+            doc.matches("<w:drawing").count(),
+            3,
+            "3 图须 3 个 drawing: {doc}"
+        );
+        assert_eq!(
+            doc.matches("BidCaption").count(),
+            3,
+            "per_image 须 3 段图注: {doc}"
+        );
         assert_eq!(doc.matches("<w:tc>").count(), 3, "3up 须 3 个单元格: {doc}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1017,9 +1158,21 @@ mod tests {
                 blocks: vec![Block::Figure(FigureBlock {
                     layout: FigureLayout::ThreeUp,
                     items: vec![
-                        FigureItem { path: img.clone(), caption: Some("图1-1 甲".to_string()), ai: false },
-                        FigureItem { path: img.clone(), caption: Some("图1-2 乙".to_string()), ai: true },
-                        FigureItem { path: img.clone(), caption: Some("图1-3 丙".to_string()), ai: false },
+                        FigureItem {
+                            path: img.clone(),
+                            caption: Some("图1-1 甲".to_string()),
+                            ai: false,
+                        },
+                        FigureItem {
+                            path: img.clone(),
+                            caption: Some("图1-2 乙".to_string()),
+                            ai: true,
+                        },
+                        FigureItem {
+                            path: img.clone(),
+                            caption: Some("图1-3 丙".to_string()),
+                            ai: false,
+                        },
                     ],
                     caption: String::new(),
                     caption_mode: CaptionMode::PerImage,
@@ -1037,7 +1190,11 @@ mod tests {
         export(&req, Path::new(TEMPLATE), &out).unwrap();
         let pkg = DocxPackage::open(&out).unwrap();
         let doc = pkg.text("word/document.xml").unwrap();
-        assert_eq!(doc.matches("BidCaption").count(), 3, "per_image 须 3 段图注: {doc}");
+        assert_eq!(
+            doc.matches("BidCaption").count(),
+            3,
+            "per_image 须 3 段图注: {doc}"
+        );
         // 图注 run 里的标注只 1 处（descpr/descr 属性里也会带标注，故按 `</w:t>` 收尾计数）
         assert_eq!(
             doc.matches("（AI 生成示意图）</w:t>").count(),
@@ -1048,8 +1205,14 @@ mod tests {
             doc.contains("<w:t xml:space=\"preserve\">图1-2 乙（AI 生成示意图）</w:t>"),
             "AI 标注应紧跟第 2 张图注: {doc}"
         );
-        assert!(!doc.contains("图1-1 甲（AI 生成示意图）"), "第 1 张不得被误标: {doc}");
-        assert!(!doc.contains("图1-3 丙（AI 生成示意图）"), "第 3 张不得被误标: {doc}");
+        assert!(
+            !doc.contains("图1-1 甲（AI 生成示意图）"),
+            "第 1 张不得被误标: {doc}"
+        );
+        assert!(
+            !doc.contains("图1-3 丙（AI 生成示意图）"),
+            "第 3 张不得被误标: {doc}"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1066,7 +1229,11 @@ mod tests {
                 title: "c".to_string(),
                 blocks: vec![Block::Figure(FigureBlock {
                     layout: FigureLayout::Wide,
-                    items: vec![FigureItem { path: img.clone(), caption: Some("图1-1 总平面".to_string()), ai: false }],
+                    items: vec![FigureItem {
+                        path: img.clone(),
+                        caption: Some("图1-1 总平面".to_string()),
+                        ai: false,
+                    }],
                     caption: String::new(),
                     caption_mode: CaptionMode::PerImage,
                     ai_generated: false,
@@ -1081,7 +1248,11 @@ mod tests {
         export(&req, Path::new(TEMPLATE), &out).unwrap();
         let pkg = DocxPackage::open(&out).unwrap();
         let doc = pkg.text("word/document.xml").unwrap();
-        assert_eq!(doc.matches("<w:drawing").count(), 1, "wide 须 1 个 drawing: {doc}");
+        assert_eq!(
+            doc.matches("<w:drawing").count(),
+            1,
+            "wide 须 1 个 drawing: {doc}"
+        );
         assert!(
             doc.contains("cx=\"6696000\""),
             "wide 须用 18.6cm 全宽 cx=6696000: {doc}"
@@ -1103,8 +1274,16 @@ mod tests {
                 blocks: vec![Block::Figure(FigureBlock {
                     layout: FigureLayout::ThreeUp,
                     items: vec![
-                        FigureItem { path: img.clone(), caption: Some("图1-1 甲".to_string()), ai: false },
-                        FigureItem { path: img.clone(), caption: Some("图1-2 乙".to_string()), ai: false },
+                        FigureItem {
+                            path: img.clone(),
+                            caption: Some("图1-1 甲".to_string()),
+                            ai: false,
+                        },
+                        FigureItem {
+                            path: img.clone(),
+                            caption: Some("图1-2 乙".to_string()),
+                            ai: false,
+                        },
                     ],
                     caption: String::new(),
                     caption_mode: CaptionMode::PerImage,
@@ -1120,9 +1299,21 @@ mod tests {
         export(&req, Path::new(TEMPLATE), &out).unwrap();
         let pkg = DocxPackage::open(&out).unwrap();
         let doc = pkg.text("word/document.xml").unwrap();
-        assert_eq!(doc.matches("<w:tc>").count(), 3, "2 图须补空单元格至 3: {doc}");
-        assert_eq!(doc.matches("<w:drawing").count(), 2, "2 图须 2 个 drawing: {doc}");
-        assert_eq!(doc.matches("BidCaption").count(), 2, "per_image 须 2 段图注: {doc}");
+        assert_eq!(
+            doc.matches("<w:tc>").count(),
+            3,
+            "2 图须补空单元格至 3: {doc}"
+        );
+        assert_eq!(
+            doc.matches("<w:drawing").count(),
+            2,
+            "2 图须 2 个 drawing: {doc}"
+        );
+        assert_eq!(
+            doc.matches("BidCaption").count(),
+            2,
+            "per_image 须 2 段图注: {doc}"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1136,7 +1327,9 @@ mod tests {
             title: "<&>".to_string(),
             chapters: vec![Chapter {
                 title: "c".to_string(),
-                blocks: vec![Block::Paragraph { text: "b".to_string() }],
+                blocks: vec![Block::Paragraph {
+                    text: "b".to_string(),
+                }],
             }],
             output_path: out.to_string_lossy().to_string(),
             style_id: None,
@@ -1162,7 +1355,9 @@ mod tests {
             title: "暗标元数据测试标题".to_string(),
             chapters: vec![Chapter {
                 title: "c".to_string(),
-                blocks: vec![Block::Paragraph { text: "b".to_string() }],
+                blocks: vec![Block::Paragraph {
+                    text: "b".to_string(),
+                }],
             }],
             output_path: out.to_string_lossy().to_string(),
             style_id: None,
@@ -1188,14 +1383,17 @@ mod tests {
     /// P0c：标题含 <&> → core.xml 里写的是转义形态 &lt;&amp;&gt;（不得裸写 XML 元字符）
     #[test]
     fn metadata_title_is_escaped() {
-        let dir = std::env::temp_dir().join(format!("qidi-bid-p0c-meta-esc-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("qidi-bid-p0c-meta-esc-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let out = dir.join("meta-esc.docx");
         let req = BidExportRequest {
             title: "<&>".to_string(),
             chapters: vec![Chapter {
                 title: "c".to_string(),
-                blocks: vec![Block::Paragraph { text: "b".to_string() }],
+                blocks: vec![Block::Paragraph {
+                    text: "b".to_string(),
+                }],
             }],
             output_path: out.to_string_lossy().to_string(),
             style_id: None,
@@ -1223,7 +1421,9 @@ mod tests {
             title: "暗标时间戳测试".to_string(),
             chapters: vec![Chapter {
                 title: "c".to_string(),
-                blocks: vec![Block::Paragraph { text: "b".to_string() }],
+                blocks: vec![Block::Paragraph {
+                    text: "b".to_string(),
+                }],
             }],
             output_path: out.to_string_lossy().to_string(),
             style_id: None,
@@ -1251,7 +1451,11 @@ mod tests {
         tpl.entries.remove("docProps/core.xml");
         let bare_tpl = dir.join("tpl-no-core.docx");
         tpl.save(&bare_tpl).unwrap();
-        assert!(!DocxPackage::open(&bare_tpl).unwrap().contains("docProps/core.xml"));
+        assert!(
+            !DocxPackage::open(&bare_tpl)
+                .unwrap()
+                .contains("docProps/core.xml")
+        );
 
         // 2) 用它导出 → 新包必须补出 core.xml
         let out = dir.join("meta-mk.docx");
@@ -1259,7 +1463,9 @@ mod tests {
             title: "补建元数据".to_string(),
             chapters: vec![Chapter {
                 title: "c".to_string(),
-                blocks: vec![Block::Paragraph { text: "b".to_string() }],
+                blocks: vec![Block::Paragraph {
+                    text: "b".to_string(),
+                }],
             }],
             output_path: out.to_string_lossy().to_string(),
             style_id: None,
@@ -1269,7 +1475,10 @@ mod tests {
         export(&req, &bare_tpl, &out).unwrap();
 
         let pkg = DocxPackage::open(&out).unwrap();
-        assert!(pkg.contains("docProps/core.xml"), "导出件缺少补建的 core.xml");
+        assert!(
+            pkg.contains("docProps/core.xml"),
+            "导出件缺少补建的 core.xml"
+        );
         let core = pkg.text("docProps/core.xml").unwrap();
         assert!(
             core.contains("<dc:creator></dc:creator>"),
@@ -1305,9 +1514,20 @@ mod tests {
         let mut style = DocStyle::default();
         style.table.cant_split = false;
         let tbl = render_table(&["h".to_string()], &[vec!["b".to_string()]], &style).unwrap();
-        assert!(!tbl.contains("<w:cantSplit/>"), "cant_split=false 全表不得含: {tbl}");
-        let tbl_on = render_table(&["h".to_string()], &[vec!["b".to_string()]], &DocStyle::default()).unwrap();
-        assert!(tbl_on.contains("<w:cantSplit/>"), "cant_split=true 全表须含: {tbl_on}");
+        assert!(
+            !tbl.contains("<w:cantSplit/>"),
+            "cant_split=false 全表不得含: {tbl}"
+        );
+        let tbl_on = render_table(
+            &["h".to_string()],
+            &[vec!["b".to_string()]],
+            &DocStyle::default(),
+        )
+        .unwrap();
+        assert!(
+            tbl_on.contains("<w:cantSplit/>"),
+            "cant_split=true 全表须含: {tbl_on}"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -1332,7 +1552,8 @@ mod tests {
     #[test]
     fn two_column_table_widths_are_weighted() {
         let header = vec!["序号".to_string(), "施工内容".to_string()];
-        let long = "塘底清淤及外运：清除塘底淤泥约 2.54 万立方米，运距 15 公里，含晾晒与压实".to_string();
+        let long =
+            "塘底清淤及外运：清除塘底淤泥约 2.54 万立方米，运距 15 公里，含晾晒与压实".to_string();
         let rows = vec![
             vec!["1".to_string(), long.clone()],
             vec!["2".to_string(), long.clone()],
@@ -1342,7 +1563,11 @@ mod tests {
         assert_eq!(widths.len(), 2, "两列表须 2 个 gridCol: {xml}");
         assert_ne!(widths[0], widths[1], "列宽不得等分: {widths:?}");
         assert!(widths[1] > widths[0], "长文列须更宽: {widths:?}");
-        assert_eq!(widths.iter().sum::<u32>(), 10546, "总宽须等于内容区宽: {widths:?}");
+        assert_eq!(
+            widths.iter().sum::<u32>(),
+            10546,
+            "总宽须等于内容区宽: {widths:?}"
+        );
         // gridCol 与单元格 tcW 用同一组宽度
         for (i, w) in widths.iter().enumerate() {
             assert!(
@@ -1377,7 +1602,11 @@ mod tests {
                 "第 {} 列宽 {w} 低于 12%（{min_share}）: {widths:?}",
                 i + 1
             );
-            assert!(*w <= 10546 * 45 / 100, "第 {} 列宽 {w} 超过 45%: {widths:?}", i + 1);
+            assert!(
+                *w <= 10546 * 45 / 100,
+                "第 {} 列宽 {w} 超过 45%: {widths:?}",
+                i + 1
+            );
         }
     }
 
@@ -1408,7 +1637,6 @@ mod tests {
         // 全表统计：3 行里恰 2 行 cantSplit
         assert_eq!(xml.matches("<w:cantSplit/>").count(), 2, "{xml}");
     }
-
 
     // -----------------------------------------------------------------------
     // P1-5 横道图（3 条）
@@ -1461,7 +1689,11 @@ mod tests {
         let pkg = DocxPackage::open(&out).unwrap();
         let doc = pkg.text("word/document.xml").unwrap();
         // span = 25 天 → 7 天/桶 → 4 桶（12-01/12-08/12-15/12-22）
-        assert_eq!(doc.matches("<w:gridCol").count(), 5, "1 工序列 + 4 桶: {doc}");
+        assert_eq!(
+            doc.matches("<w:gridCol").count(),
+            5,
+            "1 工序列 + 4 桶: {doc}"
+        );
         for label in ["工序", "12-01", "12-08", "12-15", "12-22"] {
             assert!(doc.contains(label), "表头缺 {label}: {doc}");
         }
@@ -1476,14 +1708,25 @@ mod tests {
             "底纹格数应 ≥ 工序数: {doc}"
         );
         // 业务表口径：无 BidTableHeader（doc.tables 计数不受影响）；单元格全 BidTableBody
-        assert!(!doc.contains("BidTableHeader"), "横道图不得用 BidTableHeader: {doc}");
+        assert!(
+            !doc.contains("BidTableHeader"),
+            "横道图不得用 BidTableHeader: {doc}"
+        );
         assert_eq!(
             doc.matches(r#"w:pStyle w:val="BidTableBody""#).count(),
             20,
             "4 行 × 5 列全用 BidTableBody: {doc}"
         );
-        assert_eq!(doc.matches("BidCaption").count(), 0, "标题为空不加图注: {doc}");
-        assert_eq!(doc.matches("<w:cantSplit/>").count(), 4, "每行都 cantSplit: {doc}");
+        assert_eq!(
+            doc.matches("BidCaption").count(),
+            0,
+            "标题为空不加图注: {doc}"
+        );
+        assert_eq!(
+            doc.matches("<w:cantSplit/>").count(),
+            4,
+            "每行都 cantSplit: {doc}"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1519,7 +1762,10 @@ mod tests {
         for label in ["01-01", "01-15", "06-18"] {
             assert!(xml.contains(label), "14 天桶表头缺 {label}: {xml}");
         }
-        assert!(!xml.contains("01-08"), "14 天桶不应出现 7 天步长的 01-08: {xml}");
+        assert!(
+            !xml.contains("01-08"),
+            "14 天桶不应出现 7 天步长的 01-08: {xml}"
+        );
         assert!(xml.contains("BidCaption"), "非空标题须追加图注段: {xml}");
     }
 
@@ -1531,7 +1777,11 @@ mod tests {
             tasks: vec![gantt_task("工序", "2026-01-01", "2026-08-12")], // span 224 → 16 桶
         };
         let (xml, _) = render_gantt(&ok).unwrap();
-        assert_eq!(xml.matches("<w:gridCol").count(), 17, "16 桶 + 工序列: {xml}");
+        assert_eq!(
+            xml.matches("<w:gridCol").count(),
+            17,
+            "16 桶 + 工序列: {xml}"
+        );
 
         let over = GanttBlock {
             title: String::new(),

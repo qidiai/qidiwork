@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // 标书体检(P1):评分响应 + 废标核对 + 资料授权 + 结构问题。
 // 后端入口 `bid_health_report` / `bid_health_authorize`；报告落项目目录。
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { pushSystem } from "../composables/useAgent";
@@ -63,11 +63,25 @@ const projectDir = ref("");
 const busy = ref(false);
 const error = ref("");
 const result = ref<BidHealthResult | null>(null);
+/** 报告绑定的项目目录：结果只对这份目录有效（切换目录必须清空旧报告）。 */
+const resultDir = ref("");
 
 const authorizingId = ref("");
 const authBy = ref("");
 const authScope = ref("仅用于本项目投标文件");
 const authExpires = ref("");
+const revokingId = ref("");
+
+// 报告与项目目录强绑定：手工改路径/重新选择目录后，旧报告（含其资料 ID 与
+// 授权状态）立即作废，防止"用 A 项目的报告去授权 B 项目"（体检 P0-4）。
+watch(projectDir, (next) => {
+  if (next.trim() === resultDir.value) return;
+  result.value = null;
+  resultDir.value = "";
+  authorizingId.value = "";
+  revokingId.value = "";
+  error.value = "";
+});
 
 const canRun = computed(() => !busy.value && projectDir.value.trim().length > 0);
 const pendingMaterials = computed(
@@ -87,6 +101,13 @@ function materialStatus(s: string): string {
   if (s === "authorized") return "已授权";
   if (s === "missing") return "资料缺失";
   return "待授权";
+}
+
+/** 是否为「跨项目复用」资料（本项目自有资料不需要、也不能撤销跨项目授权）。 */
+function isCrossProject(sourceProject: string): boolean {
+  const current = result.value?.report.project.id ?? "";
+  const source = sourceProject.trim();
+  return source.length > 0 && source !== current;
 }
 
 function statusClass(s: string): string {
@@ -112,13 +133,19 @@ async function pickDir(): Promise<void> {
 
 async function runReport(notify = true): Promise<void> {
   if (!canRun.value) return;
+  const dir = projectDir.value.trim();
   busy.value = true;
   error.value = "";
   try {
     const res = await invoke<BidHealthResult>("bid_health_report", {
-      projectDir: projectDir.value.trim(),
+      projectDir: dir,
     });
+    // 期间用户改了目录：丢弃这份结果，不覆盖新目录的视图。
+    if (projectDir.value.trim() !== dir) return;
     result.value = res;
+    resultDir.value = dir;
+    authorizingId.value = "";
+    revokingId.value = "";
     if (notify) {
       pushSystem(res.report.ok ? "标书体检通过" : "标书体检未通过，请查看体检报告");
     }
@@ -145,11 +172,21 @@ async function authorize(): Promise<void> {
     error.value = "请填写授权人";
     return;
   }
+  // 授权必须落在"产生这份报告"的项目目录上：目录已切换则强制重新体检。
+  const dir = resultDir.value;
+  if (!dir || dir !== projectDir.value.trim()) {
+    error.value = "项目目录已变更，请重新运行体检后再授权";
+    result.value = null;
+    resultDir.value = "";
+    authorizingId.value = "";
+    return;
+  }
   busy.value = true;
   error.value = "";
   try {
+    // 后端会按磁盘当前状态复核该资料仍为"待授权"，陈旧报告无法越权授权。
     await invoke("bid_health_authorize", {
-      projectDir: projectDir.value.trim(),
+      projectDir: dir,
       materialId: m.id,
       authorizedBy: authBy.value.trim(),
       scope: authScope.value.trim(),
@@ -161,6 +198,39 @@ async function authorize(): Promise<void> {
     await runReport(false);
   } catch (e) {
     error.value = String(e);
+    busy.value = false;
+  }
+}
+
+/** 撤销一次已生效的跨项目资料授权；追加撤销记录后刷新体检报告。 */
+async function revoke(row: MaterialRow): Promise<void> {
+  const dir = resultDir.value;
+  if (!dir || dir !== projectDir.value.trim()) {
+    error.value = "项目目录已变更，请重新运行体检后再撤销";
+    result.value = null;
+    resultDir.value = "";
+    return;
+  }
+  const ok = window.confirm(
+    `确认撤销 ${row.id}（${row.name || "未命名"}）的跨项目复用授权？\n撤销后该资料将重新变为「待授权」，需要重新授权才能写入标书。`,
+  );
+  if (!ok) return;
+  busy.value = true;
+  error.value = "";
+  revokingId.value = row.id;
+  try {
+    // 后端会按磁盘当前状态复核该资料确实已授权，陈旧报告无法越权撤销。
+    await invoke("bid_health_revoke_authorization", {
+      projectDir: dir,
+      materialId: row.id,
+    });
+    pushSystem(`已撤销 ${row.id} 的跨项目复用授权`);
+    revokingId.value = "";
+    busy.value = false;
+    await runReport(false);
+  } catch (e) {
+    error.value = String(e);
+    revokingId.value = "";
     busy.value = false;
   }
 }
@@ -257,6 +327,14 @@ async function authorize(): Promise<void> {
                     @click="authorizingId = row.id"
                   >
                     授权…
+                  </button>
+                  <button
+                    v-else-if="row.status === 'authorized' && isCrossProject(row.source_project)"
+                    class="btn tiny ghost"
+                    :disabled="busy || revokingId === row.id"
+                    @click="revoke(row)"
+                  >
+                    {{ revokingId === row.id ? "撤销中…" : "撤销授权" }}
                   </button>
                 </td>
               </tr>

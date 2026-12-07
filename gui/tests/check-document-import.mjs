@@ -8,6 +8,10 @@ import { createHash } from 'node:crypto';
 const sourcePath = fileURLToPath(new URL('../src-tauri/src/office/mod.rs', import.meta.url));
 const rawSource = fs.readFileSync(sourcePath, 'utf8');
 const source = rawSource.replace(/\r\n/g, '\n');
+// 抽取出的测试通过 crate::test_support 申请 junction / 统计权限 skip,
+// 生成 lib.rs 时必须一并带入该模块,否则独立编译会缺符号。
+const supportPath = fileURLToPath(new URL('../src-tauri/src/test_support.rs', import.meta.url));
+const supportSource = fs.readFileSync(supportPath, 'utf8').replace(/\r\n/g, '\n');
 function section(start, end) {
   const a = source.indexOf(start);
   const b = source.indexOf(end, a);
@@ -17,7 +21,8 @@ function section(start, end) {
 const code = 'use std::path::{Path, PathBuf};\nuse serde::Serialize;\n'
   + section('pub const MAX_DOCUMENT_BYTES', '/// 产物卡片')
   + section('#[cfg(windows)]\nfn is_local_absolute', '/// 预览读取/系统打开的放行门')
-  + section('#[cfg(test)]\nmod tests', '    fn write_manifest') + '}\n';
+  + section('#[cfg(test)]\nmod tests', '    fn write_manifest') + '}\n'
+  + `pub(crate) mod test_support {\n${supportSource}}\n`;
 if ((code.match(/#\[test\]/g) ?? []).length !== 8) throw new Error('聚焦测试数量发生变化，请核对测试抽取范围');
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qidi-office-import-'));
 fs.writeFileSync(path.join(dir, 'lib.rs'), code);

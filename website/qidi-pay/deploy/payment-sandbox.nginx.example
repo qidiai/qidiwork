@@ -1,0 +1,126 @@
+# QidiWork 充值中心 · 独立子域示例配置
+#
+# 用途：仅服务于 website/qidi-pay/ 静态站点，与 www.qidiai.ltd 门户部署脚本相互独立。
+# 使用前必须替换：server_name、证书路径、静态目录、/api/ 后端地址。
+#
+# 安装：
+#   sudo cp deploy/payment-sandbox.nginx.example /etc/nginx/sites-available/pay.qidiai.ltd
+#   sudo ln -s /etc/nginx/sites-available/pay.qidiai.ltd /etc/nginx/sites-enabled/
+#   sudo nginx -t && sudo systemctl reload nginx
+
+# 访问日志脱敏（双保险）：
+# 登录票据放在 URL fragment（#ticket=...），浏览器根本不会发给服务器；
+# 这里再明确不记录 $request_uri / $args / $request，避免任何查询串
+# （历史 ticket 链接、order_id 等）落进日志。log_format 允许出现在
+# sites-enabled 被 include 进的 http 上下文。
+log_format qidi_pay_safe '$remote_addr - $remote_user [$time_local] '
+                         '"$request_method $server_protocol" $status '
+                         '$body_bytes_sent $request_time';
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name pay.qidiai.ltd;
+
+    # ACME 续期放行，其余强制 HTTPS（会话 Cookie 带 Secure，必须走 TLS）。
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/acme;
+        default_type text/plain;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;   # nginx < 1.25.1 请改为 listen 443 ssl http2;
+    server_name pay.qidiai.ltd;
+
+    root /var/www/qidi-pay;
+    index index.html;
+
+    access_log /var/log/nginx/qidi-pay.access.log qidi_pay_safe;
+    error_log  /var/log/nginx/qidi-pay.error.log warn;
+
+    ssl_certificate     /etc/letsencrypt/live/pay.qidiai.ltd/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/pay.qidiai.ltd/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_cache shared:PAYSSL:10m;
+    ssl_session_timeout 10m;
+
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "no-referrer" always;
+    add_header Permissions-Policy "geolocation=(), microphone=(), camera=()" always;
+    # 若通过 window.__QIDI_PAY_API__ 使用跨域 API，请把该源加入 connect-src。
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" always;
+
+    # HTML 一律不缓存；这里使用 expires（而不是 add_header），
+    # 因为 location 内出现 add_header 会覆盖 server 级安全响应头。
+    # /login 与 /success 直接返回目录首页，避免 301 跳转丢失 ?ticket / ?order_id。
+    location = / {
+        expires -1;
+        try_files /index.html =404;
+    }
+
+    location = /index.html {
+        expires -1;
+        try_files /index.html =404;
+    }
+
+    location = /login {
+        expires -1;
+        try_files /login/index.html =404;
+    }
+
+    location = /login/ {
+        expires -1;
+        try_files /login/index.html =404;
+    }
+
+    location = /success {
+        expires -1;
+        try_files /success/index.html =404;
+    }
+
+    location = /success/ {
+        expires -1;
+        try_files /success/index.html =404;
+    }
+
+    location / {
+        try_files $uri $uri/ =404;
+        expires -1;
+    }
+
+    location /assets/ {
+        try_files $uri =404;
+        expires 1h;
+    }
+
+    # 前端默认请求同源 /api/v1/...，这里去掉 /api 前缀转发给充值服务。
+    # 会话 Cookie 由后端下发（HttpOnly; Secure; SameSite=Lax）。
+    location /api/ {
+        proxy_pass http://127.0.0.1:8090/;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 30s;
+        client_max_body_size 16k;
+    }
+
+    # 拒绝隐藏文件与备份文件。
+    location ~ /\. {
+        deny all;
+    }
+    location ~* \.(?:bak|swp|log|sql)$ {
+        deny all;
+    }
+}

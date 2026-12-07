@@ -356,7 +356,12 @@ pub fn list_workspaces(root: &Path) -> Vec<WorkspaceInfo> {
     };
     let mut list = Vec::new();
     for entry in entries.flatten() {
-        if !entry.path().is_dir() {
+        // 与 checked_task_dir 同一边界:链接/junction 目录不作为工作区列出
+        // (否则面板会把根外目录当成本地工作区)。
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if reject_document_link(&meta).is_err() || !meta.is_dir() {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -421,10 +426,54 @@ static HIDDEN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 const HIDDEN_FILE_NAME: &str = ".qidiwork-hidden.json";
 
 fn manifest_path(root: &Path, task: &str) -> Result<PathBuf, String> {
+    match checked_task_dir(root, task)? {
+        // 目录存在:一律落在 canonical 任务目录下,链接/越界已在上面拒绝。
+        Some(dir) => Ok(dir.join("manifest.json")),
+        // 目录尚不存在(还没有登记):沿用校验过任务名的字面拼接。
+        None => Ok(root.join(task).join("manifest.json")),
+    }
+}
+
+/// 任务名边界:只允许单个路径分量,拒绝分隔符/盘符/`.`/`..`/空白。
+fn validate_task_name(task: &str) -> Result<(), String> {
     if task.contains(['/', '\\', ':']) || matches!(task, "." | "..") || task.trim().is_empty() {
         return Err(format!("非法 task 名: {task}"));
     }
-    Ok(root.join(task).join("manifest.json"))
+    Ok(())
+}
+
+/// 任务目录统一边界入口(体检 P1-5):read/manifest/hidden/remove/list/delete 全部
+/// 经由这里取任务目录,禁止再"只校验 task 字符串就拼路径"。
+///
+/// - 任务名必须是单个合法路径分量;
+/// - 目录存在时不得是符号链接 / junction / 其它 reparse point;
+/// - canonicalize 后必须是工作区根的**直接子目录**(等值或越界都拒绝)。
+///
+/// 目录不存在 → `Ok(None)`,调用方按"尚无登记"处理,不替用户创建目录。
+pub fn checked_task_dir(root: &Path, task: &str) -> Result<Option<PathBuf>, String> {
+    validate_task_name(task)?;
+    let dir = root.join(task);
+    let meta = match std::fs::symlink_metadata(&dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("检查任务目录失败: {e}")),
+    };
+    // 先拒绝链接再判目录类型:符号链接指向目录时 is_dir() 为 false,
+    // 顺序反了会给出误导性的"被普通文件占用"。
+    reject_document_link(&meta)?;
+    if !meta.is_dir() {
+        return Err(format!("任务目录被普通文件占用: {}", dir.display()));
+    }
+    let canonical_root = dunce::canonicalize(root).map_err(|e| format!("工作区根解析失败: {e}"))?;
+    let canonical = dunce::canonicalize(&dir).map_err(|e| format!("任务目录解析失败: {e}"))?;
+    if canonical.parent() != Some(canonical_root.as_path()) {
+        return Err(format!(
+            "路径越界:{} 不是 {} 的直接子目录",
+            canonical.display(),
+            canonical_root.display()
+        ));
+    }
+    Ok(Some(canonical))
 }
 
 /// `<task>/.qidiwork-hidden.json`:与 manifest 同目录,task 名同样做路径边界校验。
@@ -517,6 +566,57 @@ pub fn visible_artifacts(root: &Path, task: &str) -> Result<Vec<ArtifactCard>, S
         .collect())
 }
 
+/// 稳定的产物引用：`task + path + registered_at`。
+///
+/// 同一任务下允许存在两个同名产物（不同路径/不同登记时刻），因此**只按
+/// name 定位是不安全的**：预览可能读到另一份，删除可能删错文件（体检 P0-3）。
+/// 新调用方一律携带完整三元组；旧调用方只能传 name 时，仅在 manifest 中
+/// **唯一匹配**才放行，否则报歧义错误要求刷新卡片。
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct ArtifactLocator {
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub registered_at: Option<f64>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// 按完整引用（优先）或旧 name-only（仅唯一匹配）定位 manifest 条目。
+pub fn locate_artifact(
+    root: &Path,
+    task: &str,
+    locator: &ArtifactLocator,
+) -> Result<ArtifactCard, String> {
+    let cards = read_manifest(root, task)?;
+    match (locator.path.as_deref(), locator.registered_at) {
+        (Some(path), Some(registered_at)) => cards
+            .into_iter()
+            .find(|c| c.path == path && c.registered_at == registered_at)
+            .ok_or_else(|| {
+                format!(
+                    "产物引用已失效（{path}@{registered_at}）:可能已被重新登记或移除，请刷新成果列表"
+                )
+            }),
+        (None, None) => {
+            let name = locator
+                .name
+                .as_deref()
+                .ok_or_else(|| "缺少产物引用:需 path+registered_at（或唯一 name）".to_string())?;
+            let mut matched: Vec<ArtifactCard> =
+                cards.into_iter().filter(|c| c.name == name).collect();
+            match matched.len() {
+                1 => Ok(matched.remove(0)),
+                0 => Err(format!("产物 {name} 未登记于任务 {task}")),
+                count => Err(format!(
+                    "任务 {task} 有 {count} 个同名产物 {name},无法按名称唯一定位;请携带完整引用 path+registered_at"
+                )),
+            }
+        }
+        _ => Err("产物引用不完整:path 与 registered_at 必须同时提供".to_string()),
+    }
+}
+
 /// 已登记路径的“形态”校验:本地绝对路径 + 系统打开白名单扩展名。
 /// 不要求文件存在——文件可能已缺失或条目已被隐藏,但相对路径/UNC/
 /// 非白名单扩展名必须拒绝;存在性留到真正打开/删除时再查。
@@ -545,18 +645,18 @@ fn validate_registered_path(path: &str) -> Result<(), String> {
 /// `true` 还会删除实际文件。顺序固定:校验路径 → 写 sidecar → 删文件。
 /// 删文件失败时 sidecar 已生效(面板已移除),错误向上抛给前端提示。
 ///
+/// 定位走 [`locate_artifact`]:完整三元组优先,旧 name-only 仅唯一匹配放行,
+/// 避免同名产物被移除/删除错条目。
+///
 /// **manifest 全程只读**:card.py 仍在并发 read-modify-write 它,
 /// GUI 写回会丢更新。
 pub fn remove_artifact(
     root: &Path,
     task: &str,
-    name: &str,
+    locator: &ArtifactLocator,
     delete_file: bool,
 ) -> Result<(), String> {
-    let card = read_manifest(root, task)?
-        .into_iter()
-        .find(|c| c.name == name)
-        .ok_or_else(|| format!("产物 {name} 未登记于任务 {task}"))?;
+    let card = locate_artifact(root, task, locator)?;
     validate_registered_path(&card.path)?;
     // 删除才要求文件存在;只隐藏时文件已缺失也允许清理登记。
     let target = if delete_file {
@@ -588,11 +688,12 @@ pub fn remove_artifact(
 }
 
 /// 解析已登记产物并返回规范化路径，供“打开文件夹”使用。
-pub fn reveal_artifact_path(root: &Path, task: &str, name: &str) -> Result<PathBuf, String> {
-    let card = read_manifest(root, task)?
-        .into_iter()
-        .find(|c| c.name == name)
-        .ok_or_else(|| format!("产物 {name} 未登记于任务 {task}"))?;
+pub fn reveal_artifact_path(
+    root: &Path,
+    task: &str,
+    locator: &ArtifactLocator,
+) -> Result<PathBuf, String> {
+    let card = locate_artifact(root, task, locator)?;
     validate_registered_path(&card.path)?;
     // 实际定位到 Explorer 需要文件存在。
     open_allowed(&card.path)
@@ -893,6 +994,10 @@ mod tests {
         };
         #[cfg(windows)]
         let result = if directory {
+            // 目录场景优先 junction(无需提权);目标不存在时才回退 symlink_dir。
+            if crate::test_support::create_junction(link, target) {
+                return true;
+            }
             std::os::windows::fs::symlink_dir(target, link)
         } else {
             std::os::windows::fs::symlink_file(target, link)
@@ -902,7 +1007,7 @@ mod tests {
             .as_ref()
             .is_err_and(|e| e.raw_os_error() == Some(1314))
         {
-            eprintln!("跳过 symlink 测试: Windows 未授予创建符号链接权限");
+            crate::test_support::skip_permission_test("office documents symlink");
             return false;
         }
         result.unwrap();
@@ -1037,6 +1142,220 @@ mod tests {
         root.join(task).join(".qidiwork-hidden.json")
     }
 
+    /// 旧调用形态:只给 name(仅唯一匹配时放行)。
+    fn by_name(name: &str) -> ArtifactLocator {
+        ArtifactLocator {
+            name: Some(name.to_string()),
+            ..ArtifactLocator::default()
+        }
+    }
+
+    /// 新调用形态:task+path+registered_at 完整引用。
+    fn by_ref(path: &Path, registered_at: f64) -> ArtifactLocator {
+        ArtifactLocator {
+            path: Some(path.to_string_lossy().to_string()),
+            registered_at: Some(registered_at),
+            name: None,
+        }
+    }
+
+    // ---- P0-3:同名产物消歧 / 陈旧引用 / 重复三元组 ----
+
+    #[test]
+    fn same_name_artifacts_resolve_by_full_reference() {
+        let root = fresh_root("same-name-locate");
+        let first = root.join("报告.docx");
+        let second = root.join("sub/报告.docx");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(&first, "one").unwrap();
+        fs::write(&second, "two").unwrap();
+        write_manifest(
+            &root,
+            "default",
+            serde_json::json!({
+                "task": "default",
+                "artifacts": [
+                    artifact_json(&first, "报告.docx", 10.0),
+                    artifact_json(&second, "报告.docx", 20.0)
+                ]
+            }),
+        );
+
+        // 完整引用各自命中各自的条目
+        let a = locate_artifact(&root, "default", &by_ref(&first, 10.0)).unwrap();
+        let b = locate_artifact(&root, "default", &by_ref(&second, 20.0)).unwrap();
+        assert_eq!(a.path, first.to_string_lossy());
+        assert_eq!(b.path, second.to_string_lossy());
+        assert_ne!(a.path, b.path);
+    }
+
+    #[test]
+    fn name_only_is_rejected_when_duplicates_exist() {
+        let root = fresh_root("same-name-ambiguous");
+        let first = root.join("报告.docx");
+        let second = root.join("sub/报告.docx");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(&first, "one").unwrap();
+        fs::write(&second, "two").unwrap();
+        write_manifest(
+            &root,
+            "default",
+            serde_json::json!({
+                "task": "default",
+                "artifacts": [
+                    artifact_json(&first, "报告.docx", 10.0),
+                    artifact_json(&second, "报告.docx", 20.0)
+                ]
+            }),
+        );
+
+        let err = locate_artifact(&root, "default", &by_name("报告.docx")).unwrap_err();
+        assert!(err.contains("同名产物"), "err={err}");
+        // 删除入口同样必须拒绝,不能按名称删掉第一份
+        let err = remove_artifact(&root, "default", &by_name("报告.docx"), true).unwrap_err();
+        assert!(err.contains("同名产物"), "err={err}");
+        assert!(first.exists() && second.exists(), "歧义引用不得删任何文件");
+    }
+
+    #[test]
+    fn stale_reference_is_rejected() {
+        let root = fresh_root("same-name-stale");
+        let path = root.join("报告.docx");
+        fs::write(&path, "one").unwrap();
+        write_manifest(
+            &root,
+            "default",
+            serde_json::json!({
+                "task": "default",
+                "artifacts": [artifact_json(&path, "报告.docx", 10.0)]
+            }),
+        );
+
+        // 陈旧 registered_at(文件被重新登记过)必须报失效,而不是落到别的条目
+        let err = locate_artifact(&root, "default", &by_ref(&path, 9.0)).unwrap_err();
+        assert!(err.contains("引用已失效"), "err={err}");
+        // 陈旧 path 同理
+        let other = root.join("旧路径.docx");
+        let err = locate_artifact(&root, "default", &by_ref(&other, 10.0)).unwrap_err();
+        assert!(err.contains("引用已失效"), "err={err}");
+    }
+
+    #[test]
+    fn partial_reference_is_rejected() {
+        let root = fresh_root("partial-exclusive");
+        let path = root.join("报告.docx");
+        fs::write(&path, "one").unwrap();
+        write_manifest(
+            &root,
+            "default",
+            serde_json::json!({
+                "task": "default",
+                "artifacts": [artifact_json(&path, "报告.docx", 10.0)]
+            }),
+        );
+
+        // 只给 path 或只给 registered_at 都不足以唯一定位
+        let only_path = ArtifactLocator {
+            path: Some(path.to_string_lossy().to_string()),
+            registered_at: None,
+            name: None,
+        };
+        assert!(locate_artifact(&root, "default", &only_path).is_err());
+        let only_ts = ArtifactLocator {
+            path: None,
+            registered_at: Some(10.0),
+            name: None,
+        };
+        assert!(locate_artifact(&root, "default", &only_ts).is_err());
+        // 什么都没有
+        assert!(locate_artifact(&root, "default", &ArtifactLocator::default()).is_err());
+    }
+
+    #[test]
+    fn duplicate_triplets_are_consistent_across_operations() {
+        let root = fresh_root("duplicate-triplet");
+        let path = root.join("报告.docx");
+        fs::write(&path, "one").unwrap();
+        // card.py 重复登记同一三元组(旧样本文档确实出现过):两条都能被
+        // 完整引用定位,按名称定位因歧义被拒。
+        write_manifest(
+            &root,
+            "default",
+            serde_json::json!({
+                "task": "default",
+                "artifacts": [
+                    artifact_json(&path, "报告.docx", 10.0),
+                    artifact_json(&path, "报告.docx", 10.0)
+                ]
+            }),
+        );
+        let found = locate_artifact(&root, "default", &by_ref(&path, 10.0)).unwrap();
+        assert_eq!(found.path, path.to_string_lossy());
+        assert!(locate_artifact(&root, "default", &by_name("报告.docx")).is_err());
+
+        // sidecar 以三元组为键:重复登记的同一条产物一起隐藏(它们本就是同一
+        // 个产物,不应该留下一份"半可见"的副本)。
+        remove_artifact(&root, "default", &by_ref(&path, 10.0), false).unwrap();
+        let visible = visible_artifacts(&root, "default").unwrap();
+        assert_eq!(visible.len(), 0, "重复三元组命中同一条 sidecar 登记");
+    }
+
+    // ---- P1-5:任务目录统一边界(canonical + reparse point) ----
+
+    #[test]
+    fn task_dir_must_be_real_directory_and_single_component() {
+        let root = fresh_root("task-dir-boundary");
+        fs::write(root.join("not-a-dir"), "x").unwrap();
+        let err = read_manifest(&root, "not-a-dir").unwrap_err();
+        assert!(err.contains("普通文件占用"), "err={err}");
+        assert!(read_manifest(&root, "../outside").is_err());
+        assert!(checked_task_dir(&root, "sub/dir").is_err());
+        // 目录缺失 = 尚无登记:读空,不报错也不创建
+        assert!(read_manifest(&root, "ghost").unwrap().is_empty());
+        assert!(checked_task_dir(&root, "ghost").unwrap().is_none());
+        assert!(!root.join("ghost").exists(), "边界检查不得创建目录");
+    }
+
+    #[test]
+    fn linked_task_dir_is_rejected_everywhere() {
+        let root = fresh_root("linked-task");
+        let outside =
+            std::env::temp_dir().join(format!("qidi-office-linked-outside-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("manifest.json"), "{\"artifacts\":[]}").unwrap();
+        let link = root.join("evil");
+        #[cfg(windows)]
+        let created_ok = crate::test_support::create_junction(&link, &outside)
+            || std::os::windows::fs::symlink_dir(&outside, &link).is_ok();
+        #[cfg(not(windows))]
+        let created_ok = std::os::unix::fs::symlink(&outside, &link).is_ok();
+        if !created_ok {
+            // 目录场景 junction 本应无需提权;仍失败时计数,发布门禁会失败。
+            crate::test_support::skip_permission_test("office linked task dir");
+            let _ = fs::remove_dir_all(&outside);
+            return;
+        }
+
+        let err = read_manifest(&root, "evil").unwrap_err();
+        assert!(
+            err.contains("符号链接") || err.contains("重解析点"),
+            "err={err}"
+        );
+        assert!(visible_artifacts(&root, "evil").is_err());
+        assert!(checked_task_dir(&root, "evil").is_err());
+        assert!(
+            remove_artifact(&root, "evil", &by_name("x.md"), false).is_err(),
+            "链接任务目录不得作为写入目标"
+        );
+        let names: Vec<String> = list_workspaces(&root).into_iter().map(|w| w.name).collect();
+        assert!(
+            !names.contains(&"evil".to_string()),
+            "链接目录不得列为工作区"
+        );
+        let _ = fs::remove_dir_all(&outside);
+    }
+
     #[test]
     fn hide_artifact_writes_sidecar_without_touching_manifest() {
         let root = fresh_root("hide-sidecar");
@@ -1049,7 +1368,7 @@ mod tests {
         });
         write_manifest(&root, "default", manifest.clone());
 
-        remove_artifact(&root, "default", "report.md", false).unwrap();
+        remove_artifact(&root, "default", &by_name("report.md"), false).unwrap();
 
         assert!(file.exists(), "仅从面板移除不能删除磁盘文件");
         let raw = fs::read_to_string(root.join("default/manifest.json")).unwrap();
@@ -1086,7 +1405,7 @@ mod tests {
                 "artifacts": [artifact_json(&file, "report.md", 2.0)]
             }),
         );
-        remove_artifact(&root, "default", "report.md", false).unwrap();
+        remove_artifact(&root, "default", &by_name("report.md"), false).unwrap();
         assert!(visible_artifacts(&root, "default").unwrap().is_empty());
 
         // card.py 重新登记同一文件(新 registered_at):三元组不再命中,重新可见。
@@ -1131,7 +1450,8 @@ mod tests {
                 ]
             }),
         );
-        remove_artifact(&root, "default", "a.md", false).unwrap();
+        // 两个同名不同路径:必须用完整引用定位,不能按名称歧义隐藏。
+        remove_artifact(&root, "default", &by_ref(&first, 2.0), false).unwrap();
 
         let visible = visible_artifacts(&root, "default").unwrap();
         assert_eq!(visible.len(), 1, "同名不同路径的登记不能一起隐藏");
@@ -1166,7 +1486,7 @@ mod tests {
             }),
         );
 
-        remove_artifact(&root, "default", "report.docx", true).unwrap();
+        remove_artifact(&root, "default", &by_name("report.docx"), true).unwrap();
 
         assert!(!file.exists(), "删除文件模式必须移除实际文件");
         assert_eq!(
@@ -1193,7 +1513,7 @@ mod tests {
             }),
         );
 
-        let err = remove_artifact(&root, "default", "locked.docx", true).unwrap_err();
+        let err = remove_artifact(&root, "default", &by_name("locked.docx"), true).unwrap_err();
         assert!(err.contains("删除文件失败"), "{err}");
         assert!(dir.exists(), "删除失败时目录必须原样保留");
         let hidden = read_hidden(&sidecar_path(&root, "default")).unwrap();
@@ -1219,7 +1539,7 @@ mod tests {
 
         let err = visible_artifacts(&root, "default").unwrap_err();
         assert!(err.contains("损坏"), "{err}");
-        assert!(remove_artifact(&root, "default", "report.md", false).is_err());
+        assert!(remove_artifact(&root, "default", &by_name("report.md"), false).is_err());
         assert_eq!(
             fs::read(&sidecar).unwrap(),
             b"{not json",
@@ -1294,7 +1614,7 @@ mod tests {
         );
 
         assert_eq!(visible_artifacts(&root, "default").unwrap().len(), 1);
-        assert!(remove_artifact(&root, "default", "missing.md", false).is_err());
+        assert!(remove_artifact(&root, "default", &by_name("missing.md"), false).is_err());
         assert!(
             !sidecar_path(&root, "default").exists(),
             "未命中登记不得创建 sidecar"
@@ -1316,7 +1636,7 @@ mod tests {
             }),
         );
         assert!(
-            remove_artifact(&root, "default", "report.md", false).is_err(),
+            remove_artifact(&root, "default", &by_name("report.md"), false).is_err(),
             "相对路径必须拒绝"
         );
 
@@ -1331,7 +1651,7 @@ mod tests {
             }),
         );
         assert!(
-            remove_artifact(&root, "default", "payload.exe", false).is_err(),
+            remove_artifact(&root, "default", &by_name("payload.exe"), false).is_err(),
             "非白名单扩展名必须拒绝"
         );
 
@@ -1345,7 +1665,7 @@ mod tests {
                 "artifacts": [artifact_json(&missing, "missing.md", 2.0)]
             }),
         );
-        remove_artifact(&root, "default", "missing.md", false).unwrap();
+        remove_artifact(&root, "default", &by_name("missing.md"), false).unwrap();
         assert!(visible_artifacts(&root, "default").unwrap().is_empty());
         assert!(!missing.exists());
     }
@@ -1371,7 +1691,8 @@ mod tests {
             .map(|index| {
                 let root = root.clone();
                 std::thread::spawn(move || {
-                    remove_artifact(&root, "default", &format!("f{index}.md"), false).unwrap();
+                    remove_artifact(&root, "default", &by_name(&format!("f{index}.md")), false)
+                        .unwrap();
                 })
             })
             .collect();

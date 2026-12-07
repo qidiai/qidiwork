@@ -59,6 +59,7 @@ fn req_with_figure(out: &Path) -> BidExportRequest {
         output_path: out.to_string_lossy().to_string(),
         style_id: None,
         figure_width_cm: None,
+        max_pages: None,
     }
 }
 

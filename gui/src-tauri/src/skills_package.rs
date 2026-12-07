@@ -15,6 +15,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
 
@@ -24,6 +25,42 @@ pub const SKILLS_PACKAGE_URL: &str =
 
 /// 单条目解压上限(zip bomb 防护;官方包最大条目为 ~242KB 的 XSD,余量充足)。
 const MAX_ENTRY_UNCOMPRESSED: u64 = 32 * 1024 * 1024;
+/// 下载压缩包字节上限(防磁盘/内存打满;官方包约 750KB)。
+const MAX_PACKAGE_BYTES: u64 = 16 * 1024 * 1024;
+/// 中央目录条目数上限(目录 + 文件)。
+const MAX_ENTRIES: usize = 4096;
+/// 全包解压后总字节上限。
+const MAX_TOTAL_UNCOMPRESSED: u64 = 128 * 1024 * 1024;
+/// 单条目/全包压缩比上限(解压后 / 压缩后)。
+const MAX_COMPRESSION_RATIO: u64 = 200;
+
+/// 检查一个条目的压缩比;stored(未压缩)条目天然 1:1。
+fn check_compression_ratio(name: &str, compressed: u64, uncompressed: u64) -> Result<(), String> {
+    if uncompressed == 0 {
+        return Ok(());
+    }
+    // compressed==0 却有解压输出 = 无限压缩比,直接拒绝。
+    if compressed == 0 {
+        return Err(format!("技能包条目压缩比异常,已拒绝:{name}"));
+    }
+    if uncompressed / compressed > MAX_COMPRESSION_RATIO {
+        return Err(format!(
+            "技能包条目压缩比超过 {MAX_COMPRESSION_RATIO}:1,已拒绝:{name}"
+        ));
+    }
+    Ok(())
+}
+
+/// 下载字节数上限检查(流式下载每个 chunk 后调用)。
+fn check_package_size(total: u64) -> Result<(), String> {
+    if total > MAX_PACKAGE_BYTES {
+        return Err(format!(
+            "技能包超过 {} MiB 上限,已中止",
+            MAX_PACKAGE_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok(())
+}
 
 /// 安装结果(前端展示用)。
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -391,10 +428,16 @@ fn parse_entries(bytes: &[u8]) -> Result<Vec<ZipEntry>, String> {
     if total == 0xFFFF || cd_off == 0xFFFF_FFFF {
         return Err("技能包使用了 zip64 扩展,暂不支持".to_string());
     }
+    if total > MAX_ENTRIES {
+        return Err(format!(
+            "技能包条目数 {total} 超过上限 {MAX_ENTRIES},已拒绝"
+        ));
+    }
     if cd_off >= bytes.len() {
         return Err("技能包损坏:中央目录偏移越界".to_string());
     }
     let mut out = Vec::with_capacity(total);
+    let mut total_uncompressed: u64 = 0;
     let mut p = cd_off;
     for _ in 0..total {
         if le_u32(bytes, p) != Some(CENTRAL_SIG) {
@@ -416,9 +459,16 @@ fn parse_entries(bytes: &[u8]) -> Result<Vec<ZipEntry>, String> {
         if flag & 0x1 != 0 {
             return Err(format!("技能包条目已加密,不支持:{name}"));
         }
-        if compressed == 0xFFFF_FFFF || uncompressed == 0xFFFF_FFFF || local_offset == 0xFFFF_FFFF
-        {
+        if compressed == 0xFFFF_FFFF || uncompressed == 0xFFFF_FFFF || local_offset == 0xFFFF_FFFF {
             return Err(format!("技能包条目使用 zip64 扩展,暂不支持:{name}"));
+        }
+        check_compression_ratio(&name, compressed as u64, uncompressed as u64)?;
+        total_uncompressed += uncompressed as u64;
+        if total_uncompressed > MAX_TOTAL_UNCOMPRESSED {
+            return Err(format!(
+                "技能包解压总尺寸超过 {} MiB 上限,已拒绝",
+                MAX_TOTAL_UNCOMPRESSED / (1024 * 1024)
+            ));
         }
         out.push(ZipEntry {
             name,
@@ -441,6 +491,11 @@ fn read_entry_data(bytes: &[u8], e: &ZipEntry) -> Result<Vec<u8>, String> {
     if e.uncompressed_size as u64 > MAX_ENTRY_UNCOMPRESSED {
         return Err(format!("技能包条目过大,已拒绝:{}", e.name));
     }
+    check_compression_ratio(
+        &e.name,
+        e.compressed_size as u64,
+        e.uncompressed_size as u64,
+    )?;
     let nlen = le_u16(bytes, e.local_offset + 26).unwrap_or(0) as usize;
     let elen = le_u16(bytes, e.local_offset + 28).unwrap_or(0) as usize;
     let start = e.local_offset + 30 + nlen + elen;
@@ -481,19 +536,6 @@ fn sanitize_name(raw: &str) -> Result<Vec<String>, String> {
     Ok(parts)
 }
 
-fn top_level_dirs(root: &Path) -> Result<BTreeSet<String>, String> {
-    let mut set = BTreeSet::new();
-    let entries = std::fs::read_dir(root).map_err(|e| format!("读取技能目录失败:{e}"))?;
-    for entry in entries.flatten() {
-        if entry.path().is_dir()
-            && let Ok(name) = entry.file_name().into_string()
-        {
-            set.insert(name);
-        }
-    }
-    Ok(set)
-}
-
 /// 解压技能包字节流到 `dest`(通常是 `~/.qidi/skills`)。
 ///
 /// 顶层名已存在(目录或文件)的条目**整组跳过**,不覆盖用户已有数据。
@@ -502,39 +544,102 @@ pub fn extract_zip_to_dir(bytes: &[u8], dest: &Path) -> Result<Vec<String>, Stri
     let entries = parse_entries(bytes)?;
     std::fs::create_dir_all(dest).map_err(|e| format!("创建技能目录失败:{e}"))?;
 
-    let dirs_before = top_level_dirs(dest)?;
     let names_before: BTreeSet<String> = std::fs::read_dir(dest)
         .map_err(|e| format!("读取技能目录失败:{e}"))?
         .flatten()
         .filter_map(|e| e.file_name().into_string().ok())
         .collect();
 
-    for entry in &entries {
-        let parts = sanitize_name(&entry.name)?;
-        let Some(top) = parts.first() else {
-            continue;
-        };
-        if names_before.contains(top) {
-            continue; // 已存在同名顶层条目:跳过,绝不覆盖用户数据
-        }
-        let target: PathBuf = parts.iter().fold(dest.to_path_buf(), |acc, p| acc.join(p));
-        let is_dir = entry.name.ends_with('/') || entry.name.ends_with('\\');
-        if is_dir {
-            std::fs::create_dir_all(&target)
-                .map_err(|e| format!("创建目录失败({}):{e}", target.display()))?;
-            continue;
-        }
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("创建目录失败({}):{e}", parent.display()))?;
-        }
-        let data = read_entry_data(bytes, entry)?;
-        std::fs::write(&target, &data)
-            .map_err(|e| format!("写入技能文件失败({}):{e}", target.display()))?;
-    }
+    // 先解到同卷的隐藏暂存目录,整套写成功后再逐顶层条目 rename 到位:
+    // 半途失败只会留下暂存目录(随即删除),不会留下"看起来已安装、其实缺文件"
+    // 的残缺技能目录(体检 P2)。
+    let staging = create_unique_staging(dest)?;
 
-    let dirs_after = top_level_dirs(dest)?;
-    Ok(dirs_after.difference(&dirs_before).cloned().collect())
+    let mut renamed: Vec<PathBuf> = Vec::new();
+    let result = (|| -> Result<Vec<String>, String> {
+        let mut pending: BTreeSet<String> = BTreeSet::new();
+        for entry in &entries {
+            let parts = sanitize_name(&entry.name)?;
+            let Some(top) = parts.first().cloned() else {
+                continue;
+            };
+            if names_before.contains(&top) {
+                continue; // 已存在同名顶层条目:跳过,绝不覆盖用户数据
+            }
+            let target: PathBuf = parts.iter().fold(staging.clone(), |acc, p| acc.join(p));
+            let is_dir = entry.name.ends_with('/') || entry.name.ends_with('\\');
+            if is_dir {
+                std::fs::create_dir_all(&target)
+                    .map_err(|e| format!("创建目录失败({}):{e}", target.display()))?;
+                pending.insert(top);
+                continue;
+            }
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("创建目录失败({}):{e}", parent.display()))?;
+            }
+            let data = read_entry_data(bytes, entry)?;
+            std::fs::write(&target, &data)
+                .map_err(|e| format!("写入技能文件失败({}):{e}", target.display()))?;
+            pending.insert(top);
+        }
+
+        let mut installed = Vec::new();
+        for top in pending {
+            let from = staging.join(&top);
+            let to = dest.join(&top);
+            if to.exists() {
+                continue; // 并发安装同名技能:跳过,不覆盖用户已有数据
+            }
+            std::fs::rename(&from, &to).map_err(|e| format!("安装技能 {top} 失败:{e}"))?;
+            renamed.push(to.clone());
+            // 返回值语义是"新增的顶层技能**目录**";顶层散文件(如安装说明.txt)
+            // 照常安装但不计入,调用方按目录计数。
+            if to.is_dir() {
+                installed.push(top);
+            }
+        }
+        Ok(installed)
+    })();
+
+    // 多顶层安装非事务:任一条 rename 失败时回滚本次已发布的顶层条目,
+    // 不留"装了一半"的状态(体检 P2)。
+    if result.is_err() {
+        for to in renamed.iter().rev() {
+            if to.is_dir() {
+                let _ = std::fs::remove_dir_all(to);
+            } else {
+                let _ = std::fs::remove_file(to);
+            }
+        }
+    }
+    // 无论成败都清掉暂存目录(已 rename 走的条目不在其中)。
+    let _ = std::fs::remove_dir_all(&staging);
+    result
+}
+
+/// 创建唯一暂存目录:pid + 序号 + 纳秒,且用 `create_dir`(非 create_dir_all)
+/// 保证目录不存在;旧进程崩溃残留的同名目录不会被复用。
+fn create_unique_staging(dest: &Path) -> Result<PathBuf, String> {
+    const STAGING_PREFIX: &str = ".qidiwork-skills-staging-";
+    static EXTRACT_SEQ: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..32 {
+        let seq = EXTRACT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let candidate = dest.join(format!(
+            "{STAGING_PREFIX}{}.{seq}.{nanos}",
+            std::process::id()
+        ));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("创建技能暂存目录失败:{e}")),
+        }
+    }
+    Err("创建技能暂存目录失败:连续 32 次命名冲突".to_string())
 }
 
 // ------------------------------------------------------------ 内置技能包
@@ -555,10 +660,11 @@ pub fn extract_bundled_skills(dest: &Path) -> Result<Vec<String>, String> {
 /// 总超时 60s(技能包 ~750KB;官方 updater 的 10s 不适用于下载)。
 pub async fn download_package() -> Result<Vec<u8>, String> {
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(60))
         .build()
         .map_err(|e| format!("无法初始化网络客户端:{e}"))?;
-    let resp = client
+    let mut resp = client
         .get(SKILLS_PACKAGE_URL)
         .send()
         .await
@@ -566,11 +672,22 @@ pub async fn download_package() -> Result<Vec<u8>, String> {
     if !resp.status().is_success() {
         return Err(format!("技能包下载失败:服务器返回 {}", resp.status()));
     }
-    let bytes = resp
-        .bytes()
+    if let Some(len) = resp.content_length() {
+        check_package_size(len)?;
+    }
+    // 流式累计字节上限:不信任 content-length(可缺失/可撒谎)。
+    let mut bytes = Vec::new();
+    let mut total: u64 = 0;
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| format!("技能包下载中断:{e}"))?;
-    Ok(bytes.to_vec())
+        .map_err(|e| format!("技能包下载中断:{e}"))?
+    {
+        total += chunk.len() as u64;
+        check_package_size(total)?;
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 /// 下载官方技能包 → 落 %TEMP%(与 `install-skills.bat` 同行为,顺带暴露
@@ -723,7 +840,10 @@ mod tests {
         ]);
         let dest = temp_dir("newdirs");
         let added = extract_zip_to_dir(&zip, &dest).unwrap();
-        assert_eq!(added, vec!["bid-write".to_string(), "office-tools".to_string()]);
+        assert_eq!(
+            added,
+            vec!["bid-write".to_string(), "office-tools".to_string()]
+        );
         assert_eq!(
             std::fs::read(dest.join("office-tools").join("SKILL.md")).unwrap(),
             b"---\nname: office-tools\n---\n"
@@ -757,7 +877,13 @@ mod tests {
             std::fs::read(dest.join("office-tools").join("SKILL.md")).unwrap(),
             user_skill
         );
-        assert!(!dest.join("office-tools").join("scripts").join("x.py").exists());
+        assert!(
+            !dest
+                .join("office-tools")
+                .join("scripts")
+                .join("x.py")
+                .exists()
+        );
         std::fs::remove_dir_all(&dest).ok();
     }
 
@@ -772,7 +898,12 @@ mod tests {
 
     #[test]
     fn extract_zip_rejects_zip_slip_and_absolute_paths() {
-        for bad in ["../evil.txt", "office-tools/../../evil.txt", "C:\\evil.txt", "/evil.txt"] {
+        for bad in [
+            "../evil.txt",
+            "office-tools/../../evil.txt",
+            "C:\\evil.txt",
+            "/evil.txt",
+        ] {
             let zip = build_stored_zip(&[(bad, b"x")]);
             let dest = temp_dir("slip");
             let err = extract_zip_to_dir(&zip, &dest).unwrap_err();
@@ -790,14 +921,22 @@ mod tests {
         let cd = le_u32(&zip, cd_off + 16).unwrap() as usize;
         zip[cd + 10..cd + 12].copy_from_slice(&12u16.to_le_bytes());
         let dest = temp_dir("badmethod");
-        assert!(extract_zip_to_dir(&zip, &dest).unwrap_err().contains("压缩方式不支持"));
+        assert!(
+            extract_zip_to_dir(&zip, &dest)
+                .unwrap_err()
+                .contains("压缩方式不支持")
+        );
 
         // 篡改 CRC
         let mut zip2 = build_stored_zip(&[("bid-write\\SKILL.md", b"a")]);
         let cd2 = le_u32(&zip2, find_eocd(&zip2).unwrap() + 16).unwrap() as usize;
         zip2[cd2 + 16..cd2 + 20].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
         let dest2 = temp_dir("badcrc");
-        assert!(extract_zip_to_dir(&zip2, &dest2).unwrap_err().contains("CRC"));
+        assert!(
+            extract_zip_to_dir(&zip2, &dest2)
+                .unwrap_err()
+                .contains("CRC")
+        );
         std::fs::remove_dir_all(&dest).ok();
         std::fs::remove_dir_all(&dest2).ok();
     }
@@ -809,12 +948,94 @@ mod tests {
         std::fs::remove_dir_all(&dest).ok();
     }
 
+    /// 改写中央目录第一个条目的 32 位字段(下载测试里构造恶意 zip 用)。
+    fn patch_first_central_u32(zip: &mut [u8], field_offset: usize, value: u32) {
+        let eocd = find_eocd(zip).unwrap();
+        let cd = le_u32(zip, eocd + 16).unwrap() as usize;
+        let at = cd + field_offset;
+        zip[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    /// 条目数超过上限:在解析中央目录前就拒绝(不进入解压)。
+    #[test]
+    fn reject_zip_with_too_many_entries() {
+        let mut zip = build_stored_zip(&[("bid-write\\SKILL.md", b"a")]);
+        let eocd = find_eocd(&zip).unwrap();
+        let too_many = (MAX_ENTRIES as u16) + 1;
+        zip[eocd + 10..eocd + 12].copy_from_slice(&too_many.to_le_bytes());
+        let dest = temp_dir("too-many-entries");
+        let err = extract_zip_to_dir(&zip, &dest).unwrap_err();
+        assert!(err.contains("条目数"), "err={err}");
+        std::fs::remove_dir_all(&dest).ok();
+    }
+
+    /// 解压总尺寸超过上限(压缩比 1:1,绕过单条目压缩比检查)→ 拒绝。
+    #[test]
+    fn reject_zip_with_excessive_total_uncompressed() {
+        let mut zip = build_stored_zip(&[("bid-write\\SKILL.md", b"a")]);
+        let huge = (MAX_TOTAL_UNCOMPRESSED + 1) as u32;
+        patch_first_central_u32(&mut zip, 20, huge); // compressed
+        patch_first_central_u32(&mut zip, 24, huge); // uncompressed
+        let dest = temp_dir("huge-total");
+        let err = extract_zip_to_dir(&zip, &dest).unwrap_err();
+        assert!(err.contains("总尺寸"), "err={err}");
+        std::fs::remove_dir_all(&dest).ok();
+    }
+
+    /// 高压缩比(小压缩字节宣称大解压体积)→ 拒绝。
+    #[test]
+    fn reject_zip_with_excessive_compression_ratio() {
+        let mut zip = build_stored_zip(&[("bid-write\\SKILL.md", b"a")]);
+        patch_first_central_u32(&mut zip, 20, 1024); // compressed
+        patch_first_central_u32(&mut zip, 24, 4 * 1024 * 1024); // uncompressed
+        let dest = temp_dir("bomb-ratio");
+        let err = extract_zip_to_dir(&zip, &dest).unwrap_err();
+        assert!(err.contains("压缩比"), "err={err}");
+        std::fs::remove_dir_all(&dest).ok();
+    }
+
+    /// 单条目超过 32MiB → 解压前拒绝。
+    #[test]
+    fn reject_single_entry_over_per_entry_limit() {
+        let mut zip = build_stored_zip(&[("bid-write\\SKILL.md", b"a")]);
+        let huge = (MAX_ENTRY_UNCOMPRESSED + 1) as u32;
+        patch_first_central_u32(&mut zip, 20, huge);
+        patch_first_central_u32(&mut zip, 24, huge);
+        let dest = temp_dir("entry-too-big");
+        let err = extract_zip_to_dir(&zip, &dest).unwrap_err();
+        assert!(err.contains("条目过大"), "err={err}");
+        std::fs::remove_dir_all(&dest).ok();
+    }
+
+    #[test]
+    fn package_download_size_limit_is_enforced() {
+        assert!(check_package_size(MAX_PACKAGE_BYTES).is_ok());
+        assert!(check_package_size(MAX_PACKAGE_BYTES + 1).is_err());
+    }
+
+    /// 暂存目录必须唯一且真实存在(create_dir,不复用旧目录)。
+    #[test]
+    fn staging_dirs_are_unique() {
+        let dest = temp_dir("staging-unique");
+        std::fs::create_dir_all(&dest).unwrap();
+        let a = create_unique_staging(&dest).unwrap();
+        let b = create_unique_staging(&dest).unwrap();
+        assert_ne!(a, b);
+        assert!(a.is_dir() && b.is_dir());
+        std::fs::remove_dir_all(&dest).ok();
+    }
+
     /// 内置技能包回归:解压到 tempdir,13 个技能目录全部新增且各含 SKILL.md。
     #[test]
     fn bundled_skills_extract_all() {
         let dest = temp_dir("bundled");
         let added = extract_bundled_skills(&dest).unwrap();
-        assert_eq!(added.len(), 13, "内置包应安装 13 个技能目录,实际:{:?}", added);
+        assert_eq!(
+            added.len(),
+            13,
+            "内置包应安装 13 个技能目录,实际:{:?}",
+            added
+        );
         for name in &added {
             assert!(
                 dest.join(name).join("SKILL.md").is_file(),
@@ -867,7 +1088,10 @@ mod tests {
             added.len()
         );
         assert_eq!(
-            added.iter().cloned().collect::<std::collections::BTreeSet<_>>(),
+            added
+                .iter()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>(),
             expected_dirs,
             "解压出的技能目录与包内中央目录不一致"
         );

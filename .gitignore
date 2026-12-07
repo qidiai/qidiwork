@@ -25,6 +25,8 @@ CODELY.md
 qidi.exe
 build_log.txt
 build_result.txt
+# 发布/CI 排查时的一次性工具产物(deny 报告、lock 备份、临时 venv)
+.tmp-ci/
 
 # 本机专用配置(含绝对路径),勿提交
 .mcp.json

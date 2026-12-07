@@ -67,7 +67,7 @@ GFM 表格、整行 `![图注](路径)` 成图（连写 3 行合成三栏图桌�
 所以 `chapters/01-概述.md` 里写 `![施工现场平面布置](assets/image3.png)`，
 指向 `<proj>/assets/image3.png`（写成 `chapters/assets/…` 会找不到图）。
 
-## 四个子命令
+## 五个子命令
 
 在工作目录 `gui/src-tauri` 下执行：
 
@@ -83,7 +83,58 @@ bid_project check <dir>
 
 # 4) 标书体检：评分响应 + 废标核对 + 资料授权 → 标书体检报告.md
 bid_project report <dir> [-o <report.md>]
+
+# 5) 项目次数：agent/UI 在「完整重写」前显式占用/确认/退回 1 次项目额度
+bid_project project-credit <reserve|confirm|release> --request-key <key> [--reservation-id <id>] [--attempt <n>] [--reason full-rewrite]
 ```
+
+### 项目次数计费
+
+计费口径与 `services/payment-sandbox` 的 `/v1/project-credits/*` 对齐：
+
+- **`new`（新建项目）扣 1 次**：先 `reserve`，骨架创建成功后 `confirm`，
+  创建失败 `release`。
+- **`project-credit`（完整重写）扣 1 次**：agent/UI 在「完整重写」前显式调用
+  `reserve`，完成后 `confirm`，失败 `release`。仓库内暂无独立的「完整重写」
+  CLI 流程，本命令只提供可调用入口；调用方须按下面的约定使用。
+- **普通修改、`build`、`check`、`report`/导出不扣次。** 这些命令不安装计费门禁。
+
+模式由环境变量 `QIDI_PAYMENT_PROJECT_CREDITS_MODE` 控制：
+
+| 值 | 行为 |
+| --- | --- |
+| `record`（默认） | 沙箱/离线友好：reserve/confirm 失败只打 `WARN`，创建照常进行 |
+| `enforce` | 硬门禁：reserve 失败阻止创建；创建后 confirm 失败返回 `ERROR` |
+| `off` | 完全关闭，不请求计费服务 |
+
+身份与服务地址复用充值链路：`QIDI_PAYMENT_API_URL`（默认
+`http://127.0.0.1:8088`）、`QIDI_PAYMENT_SANDBOX_TOKEN`。API 基址是本机回环且
+sandbox token 非空时使用沙箱身份（Bearer + `X-Mock-User`），否则使用
+`auth.json` 里的 QIDI JWT。token 只在 Rust 侧使用，不下发前端、不进日志。
+
+`project-credit` 调用约定：
+
+1. `reserve --request-key <key>`：成功输出一行 JSON（含 `reservation_id`）与
+   `CREDIT OK`；reservation id 会缓存在 `%TEMP%/qidiwork-project-credits/`
+   （仅 id，无凭据），供后续进程复用。
+2. `confirm` / `release --request-key <key>`：默认读取上面的缓存；也可用
+   `--reservation-id <id>` 显式指定。`request_key` 长度必须为 8..=128 字符。
+3. `--attempt <n>`：显式指定尝试序号，实际发送的 key 为 `<key>:a<n>`
+   （超过 128 字符时退化为 `new:<sha256>`）。
+4. `--reason full-rewrite` 只作为调用意图标记回显在摘要里，方便审计。
+
+`new` 的幂等键由 CLI 自动生成：`<规范化项目绝对路径>:new`（Windows 转小写；
+超长时退化为 `new:<sha256>`）。
+
+**失败重试（attempt）**：payment-sandbox 对同一 `request_key` 的 reservation 是
+终态幂等——一旦 `release`，再次 `reserve` 只返回原记录、不会重新扣次。为避免
+「创建失败 → release → 修复后重试」卡死：
+
+- `new` 与 `project-credit reserve` 遇到 `released` 终态时会**自动**派生
+  `<key>:a<时间戳+进程号>` 重新 `reserve`，随后正常 `confirm`；
+- 也可由调用方用 `--attempt <n>` 显式指定序号（`<key>:a<n>`）；
+- 净扣次仍为 1 次：已 released 的记录不再扣次，只有新 attempt 的 reservation
+  被 confirm。
 
 - `build` 默认自动编号：合并完成后**统一重号**（`第N章` / `N.M` / `N.M.K`），
   各文件不再各自从「第一章」重来；已显式编号的标题原样保留。
@@ -114,7 +165,13 @@ bid_project report <dir> [-o <report.md>]
 
 硬规则：跨项目复用资料必须在 `bid.authorizations.json` 有有效记录；没有记录 = 待授权 = `REPORT FAIL`。**未得到用户明确授权，不得把资料写入标书。** 同项目自有资料（`source_project` 等于当前项目）不需要额外授权。
 
-`report` 默认输出 `<dir>/标书体检报告.md`。退出码：`0` 通过，`1` 有评分缺项 / 未核对废标项 / 待授权资料 / 结构问题，`2` 参数或 JSON 解析错误。
+`report` 默认输出 `<dir>/标书体检报告.md`，采用原子写（同目录临时文件 +
+`sync_all` + rename），不会留下半截报告。退出码：`0` 通过，`1` 有评分缺项 / 未核对废标项 / 待授权资料 / 结构问题，`2` 参数或 JSON 解析错误。
+
+GUI 标书体检弹窗对「已授权」的跨项目资料提供「撤销授权」按钮：确认后向
+`bid.authorizations.json` 追加一条带 `revoked_at` 的记录（不删除历史），
+该资料立即回到「待授权」，并自动刷新报告。撤销只影响跨项目复用资料，
+本项目自有资料没有可撤销记录。
 
 ## 完整示例
 

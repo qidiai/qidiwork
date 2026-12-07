@@ -95,6 +95,120 @@ jobs:
       - name: Fail on drift between templates and encrypted artifact
         run: git diff --exit-code -- crates/codegen/cf-agent/src/prompt/prompt_encrypted.rs
 
+  gui:
+    # Windows GUI 发布门禁（required）：前端构建/生产依赖审计 + Tauri Rust
+    # 全量测试（含 tests/version_sync.rs 的发布版本一致性）+ 前端契约脚本
+    # （gui/tests/check-*.mjs）+ qidi-pay 静态站测试。
+    # 固定 windows-latest：Tauri 链接 WebView2，Linux runner 无法完整跑 GUI
+    # 测试；根 workspace 的 Rust 验证仍由 check / test 两个 job 承担。
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: gui/package-lock.json
+
+      - name: Install npm dependencies
+        run: npm ci --no-audit --no-fund
+        working-directory: gui
+
+      # 生产依赖高危门禁：npm audit 走 npmjs（npmmirror 未实现 audit 端点）。
+      - name: npm audit (production dependencies)
+        run: npm audit --omit=dev --registry=https://registry.npmjs.org
+        working-directory: gui
+
+      - name: Frontend build (vue-tsc + vite)
+        run: npm run build
+        working-directory: gui
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      # check-acp-lifecycle / check-document-import 会调用 cargo，因此放在
+      # Rust 工具链安装之后；其余脚本是纯 Node 源码契约检查。
+      - name: Frontend contract checks (check-*.mjs)
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(gui/tests/check-*.mjs)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "no check-*.mjs found" >&2
+            exit 1
+          fi
+          for f in "${files[@]}"; do
+            echo "::group::$f"
+            node "$f"
+            echo "::endgroup::"
+          done
+
+      - name: qidi-pay static site tests
+        run: node website/qidi-pay/test-site.mjs
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-gui-cargo-registry-${{ hashFiles('gui/src-tauri/Cargo.lock') }}
+
+      - name: Cache cargo index
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/git
+          key: ${{ runner.os }}-gui-cargo-index-${{ hashFiles('gui/src-tauri/Cargo.lock') }}
+
+      - name: Cache GUI target
+        uses: actions/cache@v4
+        with:
+          path: gui/src-tauri/target
+          key: ${{ runner.os }}-gui-cargo-test-${{ hashFiles('gui/src-tauri/Cargo.lock') }}
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      # GUI 是独立 workspace（自己的 Cargo.lock），根 job 的 cargo deny 不覆盖它。
+      - name: Deny advisories (GUI lockfile)
+        working-directory: gui/src-tauri
+        run: cargo deny check advisories
+
+      # 发布版本一致性：单一事实来源 tests/version_sync.rs，先单独跑以快速定位漂移。
+      - name: Version consistency (version_sync)
+        run: cargo test --manifest-path gui/src-tauri/Cargo.toml --test version_sync -j 2
+        env:
+          CARGO_PROFILE_DEV_DEBUGINFO: "0"
+
+      # GUI Rust 全量测试：内存纪律同根 test job（-j 2 + 关 dev debuginfo）。
+      - name: GUI Rust tests
+        run: cargo test --manifest-path gui/src-tauri/Cargo.toml --no-fail-fast -j 2
+        env:
+          RUST_TEST_THREADS: "2"
+          CARGO_PROFILE_DEV_DEBUGINFO: "0"
+
+  python-sandbox:
+    # 沙箱支付服务（services/payment-sandbox）单测门禁；不接触真实商户。
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install payment sandbox (dev extras)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e "services/payment-sandbox[dev]"
+
+      - name: pytest
+        run: pytest services/payment-sandbox -q
+
   test:
     runs-on: windows-latest
     steps:

@@ -1,0 +1,35 @@
+{
+  "currency": "CNY",
+  "packages": [
+    {
+      "id": "starter",
+      "name": "Starter",
+      "description": "Trial top-up for evaluating usage credits.",
+      "amount_cents": 990,
+      "usage_credits": 1000,
+      "project_credits": 2,
+      "plan": "trial",
+      "plan_days": 30
+    },
+    {
+      "id": "standard",
+      "name": "Standard",
+      "description": "Monthly plan with project credits.",
+      "amount_cents": 4900,
+      "usage_credits": 6000,
+      "project_credits": 10,
+      "plan": "standard",
+      "plan_days": 30
+    },
+    {
+      "id": "pro",
+      "name": "Pro",
+      "description": "High volume plan for teams.",
+      "amount_cents": 9900,
+      "usage_credits": 15000,
+      "project_credits": 30,
+      "plan": "pro",
+      "plan_days": 30
+    }
+  ]
+}

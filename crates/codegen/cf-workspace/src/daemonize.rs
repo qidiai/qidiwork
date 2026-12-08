@@ -333,12 +333,7 @@ impl PidFile {
 /// Reads the unlocked sidecar copy written at acquire time: the main
 /// file is unreadable through the held flock on Windows.
 fn read_pidfile_pid(path: &Path) -> Option<u32> {
-    let parse = |s: String| -> Option<u32> {
-        s.trim()
-            .parse::<u32>()
-            .ok()
-            .filter(|&pid| pid > 0)
-    };
+    let parse = |s: String| -> Option<u32> { s.trim().parse::<u32>().ok().filter(|&pid| pid > 0) };
     // Primary source: the unlocked sidecar copy (the locked main file
     // is unreadable on Windows while held). Fallback: the main file,
     // which IS readable on Unix and covers holders written by versions
@@ -841,6 +836,17 @@ mod tests {
         assert!(taken.is_none());
     }
 
+    /// Write the predecessor pid to both the locked pidfile and its readable
+    /// sidecar. Production readers prefer the sidecar, so tests that only
+    /// update the main file would accidentally keep pointing at the test
+    /// process and never exercise takeover.
+    #[cfg(target_os = "linux")]
+    fn write_predecessor_pid(path: &std::path::Path, pid: u32) {
+        let text = pid.to_string();
+        fs::write(path, &text).unwrap();
+        fs::write(pid_sidecar_path(path), &text).unwrap();
+    }
+
     /// Spawn a long-sleeping child to stand in for a predecessor process.
     #[cfg(target_os = "linux")]
     fn spawn_predecessor() -> Child {
@@ -874,7 +880,7 @@ mod tests {
 
         let _holder = PidFile::acquire(&path).unwrap().unwrap();
         let mut child = spawn_predecessor();
-        fs::write(&path, child.id().to_string()).unwrap();
+        write_predecessor_pid(&path, child.id());
 
         let taken = PidFile::acquire_or_take_over_matching(
             &path,
@@ -905,7 +911,7 @@ mod tests {
         let _holder = PidFile::acquire(&path).unwrap().unwrap();
         let mut child = spawn_predecessor();
         let child_pid = child.id();
-        fs::write(&path, child_pid.to_string()).unwrap();
+        write_predecessor_pid(&path, child_pid);
 
         let taken =
             PidFile::acquire_or_take_over_matching(&path, Duration::from_millis(300), "sleep")
@@ -958,7 +964,7 @@ mod tests {
         // Stand in for the stuck predecessor's flock: released only after the
         // graceful grace has expired, inside the post-kill window.
         let holder = PidFile::acquire(&path).unwrap().unwrap();
-        fs::write(&path, child.id().to_string()).unwrap();
+        write_predecessor_pid(&path, child.id());
         let release = thread::spawn(move || {
             thread::sleep(Duration::from_millis(600));
             drop(holder);
@@ -990,7 +996,7 @@ mod tests {
 
         let holder = PidFile::acquire(&path).unwrap().unwrap();
         let mut child = spawn_predecessor();
-        fs::write(&path, child.id().to_string()).unwrap();
+        write_predecessor_pid(&path, child.id());
 
         // Release the lock shortly after the takeover starts waiting,
         // simulating the predecessor finishing its drain within grace.

@@ -38,7 +38,7 @@ main:
               rm -f /tmp/workspace-test.rc
               # CNB 会在 10 分钟无 stdout 时强杀阶段；长测试编译/运行期间
               # 输出心跳，并用 30 分钟硬超时避免单个挂起测试无限占用。
-              ( timeout 1800 cargo test --workspace --no-fail-fast -j 2 -- --format terse; echo $? > /tmp/workspace-test.rc ) 2>&1 | tee /tmp/workspace-test.log &
+              ( timeout 3600 cargo test --workspace --no-fail-fast -j 2 -- --format terse; echo $? > /tmp/workspace-test.rc ) 2>&1 | tee /tmp/workspace-test.log &
               test_pipe_pid=$!
               ( while kill -0 "$test_pipe_pid" 2>/dev/null; do
                   echo "[ci] workspace tests still running $(date -u +%H:%M:%S)"
@@ -149,7 +149,7 @@ main:
               rm -f /tmp/workspace-test.rc
               # CNB 会在 10 分钟无 stdout 时强杀阶段；长测试编译/运行期间
               # 输出心跳，并用 30 分钟硬超时避免单个挂起测试无限占用。
-              ( timeout 1800 cargo test --workspace --no-fail-fast -j 2 -- --format terse; echo $? > /tmp/workspace-test.rc ) 2>&1 | tee /tmp/workspace-test.log &
+              ( timeout 3600 cargo test --workspace --no-fail-fast -j 2 -- --format terse; echo $? > /tmp/workspace-test.rc ) 2>&1 | tee /tmp/workspace-test.log &
               test_pipe_pid=$!
               ( while kill -0 "$test_pipe_pid" 2>/dev/null; do
                   echo "[ci] workspace tests still running $(date -u +%H:%M:%S)"

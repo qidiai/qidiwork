@@ -785,12 +785,12 @@ pub enum ResumeTarget {
 ///
 /// `grok` (the pre-rebrand name) and `agent` stay accepted for compatibility;
 /// anything else - an unrecognised binary, a missing argv[0] - falls back to
-/// the canonical `qidi`. Windows ships `qidi.exe`, so the file name is taken
-/// and a trailing `.exe` is stripped before matching; matching is exact
+/// the canonical `qidiwork`. Windows ships `qidiwork.exe`, so the file name is
+/// taken and a trailing `.exe` is stripped before matching; matching is exact
 /// (case-sensitive) on that stem.
 fn resolve_bin_name(argv0: Option<&str>) -> &'static str {
     let Some(raw) = argv0 else {
-        return "qidi";
+        return "qidiwork";
     };
     let file = std::path::Path::new(raw)
         .file_name()
@@ -800,7 +800,8 @@ fn resolve_bin_name(argv0: Option<&str>) -> &'static str {
     match stem {
         "grok" => "grok",
         "agent" => "agent",
-        _ => "qidi",
+        "qidi" | "qidiwork" => "qidiwork",
+        _ => "qidiwork",
     }
 }
 
@@ -933,14 +934,15 @@ mod tests {
     use super::*;
 
     /// `resolve_bin_name` decides the program name clap renders in usage and
-    /// help. Windows argv[0] is `qidi.exe`: the pre-T-0105 filter matched only
+    /// help. Windows argv[0] is `qidiwork.exe`: the pre-T-0105 filter matched only
     /// the bare legacy names and fell back to a hard-coded `"grok"`, so every
     /// real invocation printed `Usage: grok` (T-0104 census).
     #[test]
-    fn resolve_bin_name_accepts_known_names_and_falls_back_to_qidi() {
-        assert_eq!(resolve_bin_name(Some("qidi.exe")), "qidi");
-        assert_eq!(resolve_bin_name(Some("./qidi")), "qidi");
-        assert_eq!(resolve_bin_name(Some("C:\\Users\\me\\qidi.exe")), "qidi");
+    fn resolve_bin_name_accepts_known_names_and_falls_back_to_qidiwork() {
+        assert_eq!(resolve_bin_name(Some("qidi.exe")), "qidiwork");
+        assert_eq!(resolve_bin_name(Some("./qidi")), "qidiwork");
+        assert_eq!(resolve_bin_name(Some("C:\\Users\\me\\qidi.exe")), "qidiwork");
+        assert_eq!(resolve_bin_name(Some("qidiwork.exe")), "qidiwork");
         // Legacy names remain honest: they are still shipped/aliased binaries.
         assert_eq!(resolve_bin_name(Some("grok")), "grok");
         // `grok.exe` only resolves to the compat name if the extension is
@@ -949,13 +951,13 @@ mod tests {
         assert_eq!(resolve_bin_name(Some("grok.exe")), "grok");
         assert_eq!(resolve_bin_name(Some("agent")), "agent");
         // Unrecognised or absent argv[0] resolves to the canonical name.
-        assert_eq!(resolve_bin_name(Some("weird")), "qidi");
-        assert_eq!(resolve_bin_name(None), "qidi");
+        assert_eq!(resolve_bin_name(Some("weird")), "qidiwork");
+        assert_eq!(resolve_bin_name(None), "qidiwork");
     }
 
     /// The rendered `--help` text must advertise the rebranded binary name.
     #[test]
-    fn help_output_usage_line_says_qidi_not_grok() {
+    fn help_output_usage_line_says_qidiwork_not_grok() {
         let err = PagerArgs::try_parse_from(["qidi", "--help"]).unwrap_err();
         let rendered = err.render().to_string();
         // clap may style the usage heading; strip CSI escape sequences so the

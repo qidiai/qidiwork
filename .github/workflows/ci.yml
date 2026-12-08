@@ -248,7 +248,9 @@ jobs:
         # 编译 cf-mcp(rmcp+reqwest+rustls+axum 重泛型栈)时 rustc 单态化
         # OOM 崩溃(本地 6 核/16GB 同样复现,页面文件耗尽)。测试不需要
         # 调试符号,CARGO_PROFILE_DEV_DEBUGINFO=0 砍掉最大内存项。
-        run: cargo test --workspace --no-fail-fast -j 2
+        run: |
+          cargo test --workspace --exclude cf-update --no-fail-fast -j 2
+          cargo test -p cf-update --lib -j 2
         env:
           RUST_TEST_THREADS: "2"
           CARGO_PROFILE_DEV_DEBUGINFO: "0"

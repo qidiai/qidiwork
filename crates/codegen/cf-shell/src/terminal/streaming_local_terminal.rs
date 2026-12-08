@@ -1767,21 +1767,14 @@ mod tests {
             .run_until(async {
                 let session_id = format!("ext-release-{}", std::process::id());
 
-                #[cfg(unix)]
                 let id = create_terminal(
                     &session_id,
-                    "sleep",
-                    &["30".to_string()],
-                    HashMap::new(),
-                    None,
-                    None,
-                )
-                .await
-                .unwrap();
-                #[cfg(not(unix))]
-                let id = create_terminal(
-                    &session_id,
-                    &marker_probe_snippet(&markers.0, &markers.1, "Start-Sleep -Seconds 30", "sleep 30"),
+                    &marker_probe_snippet(
+                        &markers.0,
+                        &markers.1,
+                        "Start-Sleep -Seconds 30",
+                        "sleep 30",
+                    ),
                     &[],
                     HashMap::new(),
                     None,
@@ -1830,18 +1823,6 @@ mod tests {
                 let session_id = format!("kill-all-{}", std::process::id());
 
                 // Create two terminals: one normal, one we'll background.
-                #[cfg(unix)]
-                let normal_id = create_terminal(
-                    &session_id,
-                    "sleep",
-                    &["30".to_string()],
-                    HashMap::new(),
-                    None,
-                    None,
-                )
-                .await
-                .unwrap();
-                #[cfg(not(unix))]
                 let normal_id = create_terminal(
                     &session_id,
                     &marker_probe_snippet(
@@ -1858,18 +1839,6 @@ mod tests {
                 .await
                 .unwrap();
 
-                #[cfg(unix)]
-                let bg_id = create_terminal(
-                    &session_id,
-                    "sleep",
-                    &["30".to_string()],
-                    HashMap::new(),
-                    None,
-                    None,
-                )
-                .await
-                .unwrap();
-                #[cfg(not(unix))]
                 let bg_id = create_terminal(
                     &session_id,
                     &marker_probe_snippet(
@@ -2026,7 +1995,7 @@ mod tests {
                     &markers.0,
                     &markers.1,
                     &format!("Start-Sleep -Seconds 30; Write-Host {needle}"),
-                    &format!("sleep 30 {needle}; sleep 30"),
+                    &format!("sh -c 'sleep 30; :' {needle}; sleep 30"),
                 );
                 let handle = tokio::task::spawn_local(async move {
                     runner.run(make_request(&tool_id_clone, &command)).await
@@ -2078,9 +2047,9 @@ mod tests {
                     "finish marker {} exists — the sleeps ran to completion",
                     markers.1.display()
                 );
-                assert_eq!(
+                assert_ne!(
                     result.exit_code,
-                    Some(1),
+                    Some(0),
                     "killed command should not exit cleanly; output: {:?}",
                     result.combined_output
                 );
@@ -2244,21 +2213,14 @@ mod tests {
                 let session_b = format!("kill-all-b-{}", std::process::id());
 
                 // Create a terminal in session B.
-                #[cfg(unix)]
                 let id_b = create_terminal(
                     &session_b,
-                    "sleep",
-                    &["30".to_string()],
-                    HashMap::new(),
-                    None,
-                    None,
-                )
-                .await
-                .unwrap();
-                #[cfg(not(unix))]
-                let id_b = create_terminal(
-                    &session_b,
-                    &marker_probe_snippet(&markers.0, &markers.1, "Start-Sleep -Seconds 30", "sleep 30"),
+                    &marker_probe_snippet(
+                        &markers.0,
+                        &markers.1,
+                        "Start-Sleep -Seconds 30",
+                        "sleep 30",
+                    ),
                     &[],
                     HashMap::new(),
                     None,

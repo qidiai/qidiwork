@@ -297,19 +297,26 @@ mod tests {
         // from a "grok"-named path (`--list` makes the child list
         // its tests and exit immediately).
         let temp = tempfile::TempDir::new().unwrap();
-        let exe = std::env::current_exe().unwrap();
         let grok_probe = temp.path().join("grok_probe");
         #[cfg(windows)]
         let grok_probe = grok_probe.with_extension("exe");
-        std::fs::copy(&exe, &grok_probe).unwrap();
+        #[cfg(unix)]
+        let (source, args) = (std::path::PathBuf::from("/bin/sh"), vec!["-c", "sleep 60"]);
+        #[cfg(windows)]
+        let (source, args) = (
+            std::path::PathBuf::from(std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into())),
+            vec!["/c", "ping -n 60 127.0.0.1 >nul"],
+        );
+        std::fs::copy(&source, &grok_probe).unwrap();
         let mut child = std::process::Command::new(&grok_probe)
-            .arg("--list")
+            .args(&args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
             .expect("spawn grok_probe");
         assert!(is_grok_process(child.id()));
+        kill_process_by_pid(child.id()).expect("kill grok_probe");
         let _ = child.wait().expect("wait grok_probe");
         assert!(!is_grok_process(u32::MAX));
     }

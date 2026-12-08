@@ -941,7 +941,10 @@ mod tests {
     fn resolve_bin_name_accepts_known_names_and_falls_back_to_qidiwork() {
         assert_eq!(resolve_bin_name(Some("qidi.exe")), "qidiwork");
         assert_eq!(resolve_bin_name(Some("./qidi")), "qidiwork");
-        assert_eq!(resolve_bin_name(Some("C:\\Users\\me\\qidi.exe")), "qidiwork");
+        assert_eq!(
+            resolve_bin_name(Some("C:\\Users\\me\\qidi.exe")),
+            "qidiwork"
+        );
         assert_eq!(resolve_bin_name(Some("qidiwork.exe")), "qidiwork");
         // Legacy names remain honest: they are still shipped/aliased binaries.
         assert_eq!(resolve_bin_name(Some("grok")), "grok");
@@ -958,7 +961,7 @@ mod tests {
     /// The rendered `--help` text must advertise the rebranded binary name.
     #[test]
     fn help_output_usage_line_says_qidiwork_not_grok() {
-        let err = PagerArgs::try_parse_from(["qidi", "--help"]).unwrap_err();
+        let err = PagerArgs::try_parse_from(["qidiwork", "--help"]).unwrap_err();
         let rendered = err.render().to_string();
         // clap may style the usage heading; strip CSI escape sequences so the
         // assertions check the program name, not the color codes.

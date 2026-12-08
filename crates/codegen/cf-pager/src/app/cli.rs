@@ -977,8 +977,8 @@ mod tests {
             }
         }
         assert!(
-            help.contains("Usage: qidi"),
-            "`--help` must render `Usage: qidi`; got:\n{help}"
+            help.contains("Usage: qidiwork"),
+            "`--help` must render `Usage: qidiwork`; got:\n{help}"
         );
         assert!(
             !help.contains("Usage: grok"),

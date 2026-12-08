@@ -26,7 +26,7 @@ fn target_dir() -> Result<PathBuf> {
 fn local_pager_binary_path() -> Result<PathBuf> {
     Ok(target_dir()?
         .join("debug")
-        .join(format!("qidi{}", std::env::consts::EXE_SUFFIX)))
+        .join(format!("qidiwork{}", std::env::consts::EXE_SUFFIX)))
 }
 
 fn ensure_local_pager_binary(binary: &std::path::Path) -> Result<()> {
@@ -37,23 +37,17 @@ fn ensure_local_pager_binary(binary: &std::path::Path) -> Result<()> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     let mut cmd = Command::new(&cargo);
     cmd.current_dir(workspace_root()?)
-        .args([
-            "build",
-            "-p",
-            "cf-pager-bin",
-            "--bin",
-            "qidi",
-        ])
+        .args(["build", "-p", "cf-pager-bin", "--bin", "qidiwork"])
         .stdin(Stdio::null())
         .envs(cf_tty_utils::pager_env());
     cf_tty_utils::detach_std_command(&mut cmd);
     let output = cmd
         .output()
-        .with_context(|| format!("failed to spawn {cargo} to build qidi"))?;
+        .with_context(|| format!("failed to spawn {cargo} to build qidiwork"))?;
 
     if !output.status.success() {
         bail!(
-            "failed to build qidi (exit {:?})\nstdout:\n{}\nstderr:\n{}",
+            "failed to build qidiwork (exit {:?})\nstdout:\n{}\nstderr:\n{}",
             output.status.code(),
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
@@ -72,9 +66,9 @@ fn ensure_local_pager_binary(binary: &std::path::Path) -> Result<()> {
 ///
 /// Resolution order:
 /// 1. `PAGER_BINARY` env var (for CI / explicit override)
-/// 2. `CARGO_BIN_EXE_qidi` (set by `cargo test` when the bin's
+/// 2. `CARGO_BIN_EXE_qidiwork` (set by `cargo test` when the bin's
 ///    package is a dependency of the test target)
-/// 3. Build locally via `cargo build -p cf-pager-bin --bin qidi`
+/// 3. Build locally via `cargo build -p cf-pager-bin --bin qidiwork`
 ///    (the composition-root package that owns the `qidi` binary)
 pub fn pager_binary() -> Result<PathBuf> {
     if let Ok(path) = std::env::var("PAGER_BINARY") {
@@ -88,7 +82,7 @@ pub fn pager_binary() -> Result<PathBuf> {
             .with_context(|| format!("failed to absolutize PAGER_BINARY: {}", p.display()));
     }
 
-    if let Ok(path) = std::env::var("CARGO_BIN_EXE_qidi") {
+    if let Ok(path) = std::env::var("CARGO_BIN_EXE_qidiwork") {
         let p = PathBuf::from(path);
         if p.exists() {
             return Ok(p);

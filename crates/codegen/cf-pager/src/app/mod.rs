@@ -1698,7 +1698,7 @@ mod tests {
     #[test]
     fn cli_command_name_is_qidi() {
         use clap::CommandFactory;
-        assert_eq!(PagerArgs::command().get_name(), "qidi");
+        assert_eq!(PagerArgs::command().get_name(), "qidiwork");
     }
     #[test]
     fn cli_help_output_header() {
@@ -1710,7 +1710,7 @@ mod tests {
             vec![
                 "QIDI Code — AI coding assistant",
                 "",
-                "Usage: qidi [OPTIONS] [PROMPT] [COMMAND]",
+                "Usage: qidiwork [OPTIONS] [PROMPT] [COMMAND]",
                 "",
                 "Arguments:",
             ]

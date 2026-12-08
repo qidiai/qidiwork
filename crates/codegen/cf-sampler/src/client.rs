@@ -2632,18 +2632,16 @@ mod tests {
     /// `truncate` panicked here. 13 multi-byte chars yield their last 12.
     #[test]
     fn post_captures_non_ascii_bearer_tail_without_panic() {
-        let cfg = SamplerConfig {
-            // 13 fullwidth chars (3 UTF-8 bytes each) -- a byte-index
-            // cut at 12 lands mid-character.
-            api_key: Some("ａａａａａａａａａａａａａ".to_string()),
-            api_backend: ApiBackend::ChatCompletions,
-            ..minimal_config()
-        };
-        let client = SamplingClient::new(cfg).expect("client should build");
-        let SentRequest {
-            sent_bearer: bearer,
-            ..
-        } = client.post("https://example.test/v1/chat/completions");
+        // HTTP clients correctly reject non-ASCII credentials at construction
+        // time, so exercise the attribution helper directly with legal obs-text
+        // header bytes instead of pretending reqwest accepts an invalid key.
+        let token = "ａａａａａａａａａａａａａ";
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_bytes(format!("Bearer {token}").as_bytes()).unwrap(),
+        );
+        let bearer = SamplingClient::sent_fragment_from_headers(&headers, &AuthScheme::Bearer);
         assert_eq!(
             bearer.as_deref(),
             Some("ａａａａａａａａａａａａ"),

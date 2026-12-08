@@ -674,17 +674,20 @@ mod tests {
     }
     #[test]
     #[serial(bwrap_env)]
-    fn bwrap_reexec_skips_nonexistent_paths() {
+    #[cfg(all(feature = "enforce", target_os = "linux"))]
+    fn bwrap_reexec_binds_nonexistent_deny_write_paths() {
         let _g = EnvGuard::remove(BWRAP_ENV_VAR);
-        let result = bwrap_reexec_command(&["/nonexistent-test-path-xyz-12345"], &[]);
+        let missing = "/nonexistent-test-path-xyz-12345";
+        let result = bwrap_reexec_command(&[missing], &[]);
         let cmd = result.unwrap();
         let args: Vec<String> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().to_string())
             .collect();
         assert!(
-            !args.iter().any(|a| a == "/nonexistent-test-path-xyz-12345"),
-            "should skip non-existent deny_write paths, got args: {args:?}"
+            args.windows(3)
+                .any(|w| w[0] == "--ro-bind" && w[2] == missing),
+            "fail-closed sandbox must bind a placeholder over missing deny_write path, got args: {args:?}"
         );
     }
     #[test]

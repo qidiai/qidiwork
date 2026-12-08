@@ -1866,7 +1866,7 @@ mod tests {
             use std::time::Duration;
             let tmp = tempfile::TempDir::new().unwrap();
             let db = db_at(&tmp);
-            let dir = tmp.path().join("cwd-wt");
+            let dir = crate::test_support::deletable_linked_worktree(tmp.path(), "cwd-wt");
             let nested = dir.join("nested");
             std::fs::create_dir_all(&nested).unwrap();
             let record = crate::db::WorktreeRecord {

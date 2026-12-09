@@ -9,6 +9,8 @@ export interface OfficeDocument {
 
 export const DOCUMENT_EXTENSIONS = ["doc", "docx", "xls", "xlsx", "ppt", "pptx", "pdf", "txt", "md", "csv"];
 export const MAX_DOCUMENT_BYTES = 32 * 1024 * 1024;
+/** 大文件提示阈值(不拦截):解析和检索会明显变慢。 */
+export const LARGE_DOCUMENT_WARN_BYTES = 10 * 1024 * 1024;
 export const documentsBySession = ref<Record<string, OfficeDocument[]>>({});
 const revisions = new Map<string, number>();
 

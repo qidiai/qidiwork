@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, reactive, nextTick, computed, watch, onBeforeUnmount } from "vue";
 import { useAgentState, startSession, sendTask, cancelTurn, flushQueueNow, removeQueued, initAgent, loadEarlierMessages, replayNeedsConfirm, pushSystem, type ToolCallItem, type PromptImage } from "../composables/useAgent";
-import { DOCUMENT_EXTENSIONS, MAX_DOCUMENT_BYTES, importDocument, readFileData, type OfficeDocument } from "../composables/useOfficeFiles";
+import { DOCUMENT_EXTENSIONS, LARGE_DOCUMENT_WARN_BYTES, MAX_DOCUMENT_BYTES, importDocument, readFileData, type OfficeDocument } from "../composables/useOfficeFiles";
 import { usePreviewTabs } from "../composables/usePreview";
 import { useOfficeState } from "../composables/useOffice";
 import { handleLinkClick } from "../services/render";
@@ -45,6 +45,16 @@ const currentDraft = computed(() => {
 const draft = computed({ get: () => currentDraft.value.text, set: (v: string) => { currentDraft.value.text = v; } });
 const pendingFiles = computed(() => currentDraft.value.files);
 const attachError = computed(() => currentDraft.value.error);
+/** 大文件不拦截,只提示会慢;随附件列表实时变化,移除后自动消失。 */
+const attachNotice = computed(() => {
+  const big = currentDraft.value.files.filter(
+    (f) => f.kind === "document" && f.file.size >= LARGE_DOCUMENT_WARN_BYTES,
+  );
+  if (!big.length) return "";
+  return big
+    .map((f) => `「${f.file.name}」较大（${(f.file.size / 1024 / 1024).toFixed(1)}MB），导入、解析和检索会比较慢`)
+    .join("；");
+});
 
 function draftIsEmpty(state: TaskDraft): boolean {
   return !state.text && !state.files.length && !state.template && !state.error && state.format === "Word 文档";
@@ -638,6 +648,7 @@ void initAgent().catch((e) => pushSystem(`实时事件通道初始化失败，�
       <p v-if="hasVideo" class="media-notice">视频仅发送最多 6 张均匀采样画面，不上传原片、不含声音，可能遗漏短暂细节；图片和画面分析需模型支持图像理解。</p>
       <div v-if="preparing" class="preparation-status" role="status">{{ preparationLabel }}<button type="button" @click="cancelPreparation">取消准备</button></div>
       <div v-if="attachError" class="attach-error" role="alert">{{ attachError }}</div>
+      <div v-if="attachNotice" class="attach-notice" role="status">{{ attachNotice }}</div>
       <div class="composer">
         <input ref="fileInput" type="file" :accept="acceptFiles" multiple class="file-input" :disabled="sending || !!permission" @change="onFileChange" />
         <textarea ref="composerInput" v-model="draft" class="composer-input" rows="3" aria-label="任务要求" :placeholder="placeholder"
@@ -993,6 +1004,7 @@ void initAgent().catch((e) => pushSystem(`实时事件通道初始化失败，�
 .media-attachment .attachment-name { max-width: 115px; }
 .attachment-preview { display: block; width: 100%; height: 90px; object-fit: contain; border-radius: 5px; background: var(--bg-base); margin-bottom: 6px; }
 .media-notice { color: var(--text-secondary); font-size: 12px; line-height: 1.6; margin: 0 0 8px; }
+.attach-notice { color: var(--text-secondary); font-size: 12px; line-height: 1.6; margin: 0 0 8px; }
 .preparation-status { display: flex; align-items: center; gap: 8px; justify-content: space-between; color: var(--accent); font-size: 12px; margin-bottom: 8px; }
 .preparation-status button { flex-shrink: 0; border: 1px solid var(--border); border-radius: 5px; padding: 4px 8px; background: var(--bg-panel); color: var(--text-secondary); }
 .attachment-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 180px; }

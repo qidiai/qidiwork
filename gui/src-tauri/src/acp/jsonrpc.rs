@@ -73,16 +73,34 @@ pub fn parse_incoming(line: &str) -> Option<Incoming> {
             let result = match v.get("error") {
                 Some(err) => Err((
                     err.get("code").and_then(|c| c.as_i64()).unwrap_or(-1),
-                    err.get("message")
-                        .and_then(|m| m.as_str())
-                        .unwrap_or("unknown")
-                        .to_string(),
+                    error_message(err),
                 )),
                 None => Ok(v.get("result").cloned().unwrap_or(Value::Null)),
             };
             Some(Incoming::Response { id, result })
         }
         (None, None) => None,
+    }
+}
+
+/// JSON-RPC 错误里真正的原因常常在 `data`(内核把细节放这里,`message`
+/// 只有规范默认值,例如 -32603 的 "Internal error")。带上并截断,
+/// 否则用户只能看到无法定位的「Internal error」。
+fn error_message(err: &Value) -> String {
+    const MAX_DETAIL_CHARS: usize = 500;
+    let message = err
+        .get("message")
+        .and_then(|m| m.as_str())
+        .unwrap_or("unknown");
+    match err.get("data").filter(|d| !d.is_null()) {
+        Some(data) => {
+            let mut detail = data.to_string();
+            if detail.chars().count() > MAX_DETAIL_CHARS {
+                detail = detail.chars().take(MAX_DETAIL_CHARS).collect::<String>() + "…";
+            }
+            format!("{message}: {detail}")
+        }
+        None => message.to_string(),
     }
 }
 
@@ -136,5 +154,45 @@ mod tests {
     fn garbage_line_is_none() {
         assert!(parse_incoming("not json").is_none());
         assert!(parse_incoming(r#"{"foo":1}"#).is_none());
+    }
+
+    #[test]
+    fn error_data_is_surfaced_in_message() {
+        let parsed = parse_incoming(
+            r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"Internal error","data":{"code":"internal_error","detail":"mcp server crashed"}}}"#,
+        )
+        .unwrap();
+        match parsed {
+            Incoming::Response {
+                id: 3,
+                result: Err((code, message)),
+            } => {
+                assert_eq!(code, -32603);
+                assert!(message.contains("mcp server crashed"), "{message}");
+            }
+            other => panic!("应为 Response(err): {other:?}"),
+        }
+    }
+
+    #[test]
+    fn error_data_is_truncated() {
+        let big = "x".repeat(2_000);
+        let line = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "error": {"code": -32603, "message": "Internal error", "data": big},
+        })
+        .to_string();
+        let parsed = parse_incoming(&line).unwrap();
+        match parsed {
+            Incoming::Response {
+                result: Err((_, message)),
+                ..
+            } => {
+                assert!(message.chars().count() < 600, "len={}", message.chars().count());
+                assert!(message.ends_with('…'), "{message}");
+            }
+            other => panic!("应为 Response(err): {other:?}"),
+        }
     }
 }

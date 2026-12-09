@@ -184,13 +184,18 @@ fn parse_details_path(prompt: &str) -> Option<String> {
 /// Pull the absolute `.../strategy.md` path out of the strategist prompt
 /// (walk left from `/strategy.md` to the path start).
 fn parse_strategy_path(prompt: &str) -> Option<String> {
-    // marker_end already points past the marker for both spellings
-    // (Windows Path::join renders backslashes). Slice [start..marker_end].
+    // Both spellings must land PAST the marker (Windows Path::join renders
+    // backslashes, Unix forward slashes). A bare `find` returns the marker
+    // start, which should not be treated as the path end.
     let end = prompt
         .find("/strategy.md")
-        .or_else(|| prompt.rfind("\\strategy.md").map(|i| i + "\\strategy.md".len()))?;
-    let end_idx = end;
-    let start = prompt[..end_idx]
+        .map(|i| i + "/strategy.md".len())
+        .or_else(|| {
+            prompt
+                .rfind("\\strategy.md")
+                .map(|i| i + "\\strategy.md".len())
+        })?;
+    let start = prompt[..end]
         .rfind(|c: char| !c.is_ascii_graphic() || c == '`')
         .map(|i| i + 1)
         .unwrap_or(0);

@@ -1901,7 +1901,10 @@ mod tests {
             AuthManager::new(dir.path(), GrokComConfig::default())
                 .with_proxy_base_url(&dead_proxy_url()),
         );
-        let cmd = r#"sh -c 'i=0; while [ $i -lt 2000 ]; do printf "%s" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" >&2; i=$((i+1)); done; printf token'"#;
+        // One line per chunk: a single 80 KiB line has no newline, and the CI
+        // log readers (bufio.Scanner) reject it as "token too long", which
+        // made every failure after this test undiagnosable.
+        let cmd = r#"sh -c 'i=0; while [ $i -lt 2000 ]; do printf "%s\n" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" >&2; i=$((i+1)); done; printf token'"#;
         let (auth, _) = run_external_auth_provider(cmd, &mgr, false, None)
             .await
             .expect("CLI path must inherit stderr so large stderr does not deadlock");

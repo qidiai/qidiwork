@@ -192,6 +192,7 @@ pub(super) fn render_goal_plan_block(plan_path: &std::path::Path, names: &GoalTo
     );
     // Column-0 single-line `Plan: <abs>` contract — see fn docs.
     GOAL_PLAN_BLOCK_TEMPLATE
+        .replace("\r\n", "\n")
         .replace("{PLAN_PATH}", &plan_path.display().to_string())
         .replace("{TODO_TOOL}", &names.todo)
 }

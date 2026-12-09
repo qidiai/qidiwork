@@ -72,16 +72,21 @@ fn spawn_planner_coordinator_capturing(
                 // The prompt embeds the path several times; we
                 // just need any one. Walk left from the first
                 // `/plan.md` occurrence to find the absolute path.
-                // marker_end already points past the marker for both spellings;
-                // slice [start..marker_end] with no extra length addition.
-                let plan_path = req.prompt.find("/plan.md").or_else(|| req.prompt.rfind("\\plan.md").map(|i| i + "\\plan.md".len())).map(|marker_end| {
-                    let end = marker_end;
-                    let start = req.prompt[..marker_end]
-                        .rfind(|c: char| !c.is_ascii_graphic() || c == '`')
-                        .map(|i| i + 1)
-                        .unwrap_or(0);
-                    req.prompt[start..end].to_string()
-                });
+                // Both spellings must land PAST the marker: Windows renders
+                // backslashes, Unix forward slashes (a bare `find` returns the
+                // marker start, which would truncate to the parent directory).
+                let plan_path = req
+                    .prompt
+                    .find("/plan.md")
+                    .map(|i| i + "/plan.md".len())
+                    .or_else(|| req.prompt.rfind("\\plan.md").map(|i| i + "\\plan.md".len()))
+                    .map(|marker_end| {
+                        let start = req.prompt[..marker_end]
+                            .rfind(|c: char| !c.is_ascii_graphic() || c == '`')
+                            .map(|i| i + 1)
+                            .unwrap_or(0);
+                        req.prompt[start..marker_end].to_string()
+                    });
                 let result = match &behaviour {
                     SpawnBehaviour::WritePlanThenDone { body } => {
                         if let Some(p) = plan_path.as_deref() {
@@ -852,16 +857,24 @@ async fn lifecycle_fail_pause_resume_retry_success() {
                 while let Some(ev) = rx.recv().await {
                     if let SubagentEvent::Spawn(req) = ev {
                         let n = count_task.fetch_add(1, SeqOrd::SeqCst);
-                        // marker_end already points past the marker (same as
-                        // the coordinator path above).
-                        let plan_path = req.prompt.find("/plan.md").or_else(|| req.prompt.rfind("\\plan.md").map(|i| i + "\\plan.md".len())).map(|marker_end| {
-                            let end = marker_end;
-                            let start = req.prompt[..marker_end]
-                                .rfind(|c: char| !c.is_ascii_graphic() || c == '`')
-                                .map(|i| i + 1)
-                                .unwrap_or(0);
-                            req.prompt[start..end].to_string()
-                        });
+                        // Both spellings must land PAST the marker (same as the
+                        // coordinator path above); a bare `find` returns the
+                        // marker start and truncates Unix paths to the parent
+                        // directory.
+                        let plan_path = req
+                            .prompt
+                            .find("/plan.md")
+                            .map(|i| i + "/plan.md".len())
+                            .or_else(|| {
+                                req.prompt.rfind("\\plan.md").map(|i| i + "\\plan.md".len())
+                            })
+                            .map(|marker_end| {
+                                let start = req.prompt[..marker_end]
+                                    .rfind(|c: char| !c.is_ascii_graphic() || c == '`')
+                                    .map(|i| i + 1)
+                                    .unwrap_or(0);
+                                req.prompt[start..marker_end].to_string()
+                            });
                         if let Some(ref p) = plan_path {
                             targets_task.lock().unwrap().push(p.clone());
                         }

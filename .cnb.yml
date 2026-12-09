@@ -28,7 +28,9 @@ main:
             - apt-get update -qq
             - apt-get install -y -qq protobuf-compiler python3 chromium ripgrep
             - export CARGO_PROFILE_DEV_DEBUGINFO=0
-            - export RUST_TEST_THREADS=1
+            # 串行(1)会让 workspace 测试超过 60 分钟硬超时（2026-12-08 实测
+            # 36 分钟仍未跑完 cf-shell），保持 2。
+            - export RUST_TEST_THREADS=2
             # CNB 的 stage 日志要 repo-cnb-trigger:r 权限,git token 没有。
             # 失败时把最后 120 行错误写进公开可读的 commit annotation
             # (用流水线内置 CNB_TOKEN,配置里不落任何密钥),便于无额外
@@ -145,7 +147,9 @@ main:
             - apt-get update -qq
             - apt-get install -y -qq protobuf-compiler python3 chromium ripgrep
             - export CARGO_PROFILE_DEV_DEBUGINFO=0
-            - export RUST_TEST_THREADS=1
+            # 串行(1)会让 workspace 测试超过 60 分钟硬超时（2026-12-08 实测
+            # 36 分钟仍未跑完 cf-shell），保持 2。
+            - export RUST_TEST_THREADS=2
             # CNB 的 stage 日志要 repo-cnb-trigger:r 权限,git token 没有。
             # 失败时把最后 120 行错误写进公开可读的 commit annotation
             # (用流水线内置 CNB_TOKEN,配置里不落任何密钥),便于无额外

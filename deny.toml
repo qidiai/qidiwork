@@ -25,6 +25,10 @@ multiple-versions = "warn"
 db-urls = ["https://github.com/RustSec/advisory-db"]
 version = 2
 yanked = "deny"
+# GUI 是独立 workspace，依赖集更小：有些 ignore 在它那里匹配不到任何
+# crate（例如 chrono 只在根图里）。未命中的 ignore 降级为 warning，
+# 否则同一份 deny.toml 无法同时服务两个 workspace。
+unused-ignored-advisory = "warn"
 # 已评估的残余 advisory（2026-12-07 cargo update 之后仍存在）。
 # 逐条理由、可达性与复审日期见 docs/ops/dependency-advisory-triage.md。
 # 原则：能升就升；这里只留需要跨大版本迁移或上游无修复的条目。

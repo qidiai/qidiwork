@@ -300,8 +300,10 @@ mod tests {
         let grok_probe = temp.path().join("grok_probe");
         #[cfg(windows)]
         let grok_probe = grok_probe.with_extension("exe");
+        // `; :` keeps the shell alive instead of letting dash exec the last
+        // command in place (which would replace argv[0] and drop "grok").
         #[cfg(unix)]
-        let (source, args) = (std::path::PathBuf::from("/bin/sh"), vec!["-c", "sleep 60"]);
+        let (source, args) = (std::path::PathBuf::from("/bin/sh"), vec!["-c", "sleep 60; :"]);
         #[cfg(windows)]
         let (source, args) = (
             std::path::PathBuf::from(std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into())),

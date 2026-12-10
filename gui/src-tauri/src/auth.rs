@@ -372,6 +372,13 @@ async fn run_device_login(app: AppHandle, program: String, home: PathBuf) {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        // 与主会话一致：隐藏 console 子进程的窗口。否则登录期间会弹出
+        // 一个黑窗口，用户关掉它时内核收到 CTRL_CLOSE_EVENT，以
+        // 0xC000013A(STATUS_CONTROL_C_EXIT) 退出，前端显示“登录未完成”。
+        command.creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0);
+    }
     if inject_oauth_env(&mut command).is_err() {
         let _ = app.emit(
             "auth-event",

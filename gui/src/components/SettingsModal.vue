@@ -641,6 +641,7 @@ onMounted(() => {
 .modal {
   width: 480px;
   max-width: calc(100vw - 48px);
+  max-height: calc(100vh - 48px);
   background: var(--bg-base);
   border: 1px solid var(--border);
   border-radius: 12px;
@@ -676,6 +677,8 @@ onMounted(() => {
   flex-direction: column;
   gap: 14px;
   color: var(--text-primary);
+  overflow-y: auto;
+  min-height: 0;
 }
 
 .field {

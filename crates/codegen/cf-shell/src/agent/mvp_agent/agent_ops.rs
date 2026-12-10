@@ -3146,6 +3146,17 @@ impl MvpAgent {
         let sampling_config = self
             .resolve_sampling_config_for_model(&session_model_id, origin_client.clone());
         if self.auth_method_id.load().is_none() {
+            // GUI 可能在登录完成前就启动了内核：initialize 时本地还没有
+            // 缓存 token，default_auth_method_id 自然是 None；登录成功后
+            // token 才落盘。此时补选 cached_token，而不是把 session/new
+            // 直接拒成 -32000。
+            if self.auth_manager.current().is_some() {
+                self.set_auth_method(acp::AuthMethodId::new(
+                    crate::agent::auth_method::CACHED_TOKEN_AUTH_METHOD_ID,
+                ));
+            }
+        }
+        if self.auth_method_id.load().is_none() {
             return Err(acp::Error::auth_required().data("no auth method id provided"));
         }
         let auth_method_id = std::sync::Arc::clone(&self.auth_method_id);

@@ -300,10 +300,11 @@ mod tests {
         let grok_probe = temp.path().join("grok_probe");
         #[cfg(windows)]
         let grok_probe = grok_probe.with_extension("exe");
-        // `; :` keeps the shell alive instead of letting dash exec the last
-        // command in place (which would replace argv[0] and drop "grok").
+        // Use a copy of `sleep` so the probe does not depend on shell exec
+        // optimization, PATH lookup, or overwritten argv[0]: the process
+        // stays alive for 60s with the grok-named path in its cmdline.
         #[cfg(unix)]
-        let (source, args) = (std::path::PathBuf::from("/bin/sh"), vec!["-c", "sleep 60; :"]);
+        let (source, args) = (std::path::PathBuf::from("/bin/sleep"), vec!["60"]);
         #[cfg(windows)]
         let (source, args) = (
             std::path::PathBuf::from(std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into())),
@@ -317,8 +318,35 @@ mod tests {
             .stderr(std::process::Stdio::null())
             .spawn()
             .expect("spawn grok_probe");
-        assert!(is_grok_process(child.id()));
-        kill_process_by_pid(child.id()).expect("kill grok_probe");
+        let pid = child.id();
+        // The exec may not be visible in /proc on the first slice; poll briefly
+        // instead of racing the child's startup.
+        let mut found = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if is_grok_process(pid) {
+                found = true;
+                break;
+            }
+            if child.try_wait().ok().flatten().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if !found {
+            #[cfg(target_os = "linux")]
+            let detail = std::fs::read(format!("/proc/{pid}/cmdline"))
+                .map(|b| String::from_utf8_lossy(&b).replace('\0', " "))
+                .unwrap_or_else(|e| format!("<read /proc/{pid}/cmdline: {e}>"));
+            #[cfg(not(target_os = "linux"))]
+            let detail = String::from("n/a");
+            panic!(
+                "probe {pid} not recognised; cmdline={detail:?}; exited={:?}",
+                child.try_wait()
+            );
+        }
+        assert!(is_grok_process(pid));
+        kill_process_by_pid(pid).expect("kill grok_probe");
         let _ = child.wait().expect("wait grok_probe");
         assert!(!is_grok_process(u32::MAX));
     }

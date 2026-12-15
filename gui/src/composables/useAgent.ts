@@ -878,7 +878,7 @@ async function onAcpEvent(ev: AcpEvent) {
         const bucket = activeBucket();
         pushBucketSystem(
           bucket ?? ensurePlaceholder(),
-          "助手连接已断开，请点击底部「重新连接」；当前任务和未发送内容会保留。",
+          "助手连接已断开，请点击底部「重新连接」；当前任务已中断，排队未发送的消息已清空，输入框草稿仍保留。",
         );
       }
       break;

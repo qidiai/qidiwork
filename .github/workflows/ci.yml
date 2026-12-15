@@ -97,8 +97,8 @@ jobs:
 
   gui:
     # Windows GUI 发布门禁（required）：前端构建/生产依赖审计 + Tauri Rust
-    # 全量测试（含 tests/version_sync.rs 的发布版本一致性）+ 前端契约脚本
-    # （gui/tests/check-*.mjs）+ qidi-pay 静态站测试。
+    # 全量测试（含 tests/version_sync.rs 的发布版本一致性）+ qidiwork-cli 测试
+    # + 前端契约脚本（gui/tests/check-*.mjs）+ qidi-pay 静态站测试。
     # 固定 windows-latest：Tauri 链接 WebView2，Linux runner 无法完整跑 GUI
     # 测试；根 workspace 的 Rust 验证仍由 check / test 两个 job 承担。
     runs-on: windows-latest
@@ -186,6 +186,14 @@ jobs:
       # GUI Rust 全量测试：内存纪律同根 test job（-j 2 + 关 dev debuginfo）。
       - name: GUI Rust tests
         run: cargo test --manifest-path gui/src-tauri/Cargo.toml --no-fail-fast -j 2
+        env:
+          RUST_TEST_THREADS: "2"
+          CARGO_PROFILE_DEV_DEBUGINFO: "0"
+
+      # qidiwork-cli 是 GUI workspace 的子 crate（gui/src-tauri/cli），上面的
+      # GUI 全量测试不会覆盖它；单独设门禁，内存纪律与 GUI Rust tests 对齐。
+      - name: qidiwork-cli tests
+        run: cargo test --manifest-path gui/src-tauri/Cargo.toml -p qidiwork-cli --no-fail-fast -j 2
         env:
           RUST_TEST_THREADS: "2"
           CARGO_PROFILE_DEV_DEBUGINFO: "0"

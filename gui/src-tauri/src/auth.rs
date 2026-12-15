@@ -338,6 +338,156 @@ fn looks_like_user_code(s: &str) -> bool {
         })
 }
 
+// --------------------------------------------- 设备码验证 URL 白名单 --
+
+/// 规范化主机名:小写、去尾点(URL 解析保留尾点,不能让它绕过同域比较)。
+fn normalize_host(raw: &str) -> String {
+    raw.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// 校验时使用的主机键:IP 字面量与域名分开,避免 `127.0.0.1` 与同名域名混淆。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HostKey {
+    Ip(String),
+    Domain(String),
+}
+
+fn host_key(url: &url::Url) -> Option<HostKey> {
+    match url.host()? {
+        url::Host::Domain(d) => {
+            let d = normalize_host(d);
+            (!d.is_empty()).then_some(HostKey::Domain(d))
+        }
+        url::Host::Ipv4(ip) => Some(HostKey::Ip(ip.to_string())),
+        url::Host::Ipv6(ip) => Some(HostKey::Ip(ip.to_string())),
+    }
+}
+
+fn describe_host(host: &HostKey) -> String {
+    match host {
+        HostKey::Ip(ip) | HostKey::Domain(ip) => ip.clone(),
+    }
+}
+
+/// 回环主机:localhost / 127.0.0.0/8 / ::1。仅这些主机允许明文 http。
+fn is_loopback_host(host: &HostKey) -> bool {
+    match host {
+        HostKey::Ip(ip) => ip
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|addr| addr.is_loopback()),
+        HostKey::Domain(d) => d == "localhost",
+    }
+}
+
+/// 常见两段式公共后缀:这些后缀下取最后三段作为可注册域(如 qidiai.com.cn)。
+/// 只用于收紧同域判断;未列入的后缀按最后两段处理,不会放宽到跨可注册域。
+const TWO_PART_PUBLIC_SUFFIXES: &[&str] = &[
+    "ac.cn", "com.cn", "edu.cn", "gov.cn", "net.cn", "org.cn", "ac.jp", "co.jp", "ne.jp",
+    "or.jp", "ac.uk", "co.uk", "gov.uk", "org.uk", "com.au", "net.au", "org.au", "com.br",
+    "com.hk", "com.mo", "com.my", "com.sg", "com.tw", "co.in", "co.kr", "or.kr", "co.nz",
+    "co.za",
+];
+
+/// 取可注册域:最后两段;已知两段式公共后缀取最后三段。单标签/空主机返回 None。
+fn registrable_domain(domain: &str) -> Option<String> {
+    let labels: Vec<&str> = domain.split('.').filter(|l| !l.is_empty()).collect();
+    if labels.len() < 2 {
+        return None;
+    }
+    let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    let take = if labels.len() >= 3 && TWO_PART_PUBLIC_SUFFIXES.contains(&last_two.as_str()) {
+        3
+    } else {
+        2
+    };
+    Some(labels[labels.len() - take..].join("."))
+}
+
+/// 验证 URL 主机是否落在 issuer 的信任域内:
+/// - issuer 为 IP/localhost:要求精确 host 相同(本地/内网调试);
+/// - issuer 为域名:要求同一可注册域(api.qidiai.ltd 与 accounts.qidiai.ltd 同域);
+/// - 单标签/非法主机不放宽,只允许精确匹配。
+fn hosts_share_scope(uri_host: &HostKey, issuer_host: &HostKey) -> bool {
+    if matches!(issuer_host, HostKey::Ip(_)) || is_loopback_host(issuer_host) {
+        return uri_host == issuer_host;
+    }
+    match (uri_host, issuer_host) {
+        (HostKey::Domain(uri), HostKey::Domain(issuer)) => {
+            if uri == issuer {
+                return true;
+            }
+            match (registrable_domain(uri), registrable_domain(issuer)) {
+                (Some(a), Some(b)) => a == b,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// 设备码验证 URL 不合规的具体原因(用于 warning 日志与单测)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VerificationUriError {
+    /// 无法解析;只记录长度,避免把可能含 user_code 的原始行写进日志。
+    Unparseable(usize),
+    InvalidIssuer,
+    InsecureScheme(String),
+    NonLoopbackHttp(String),
+    HostMismatch {
+        host: String,
+        issuer_host: String,
+    },
+}
+
+impl std::fmt::Display for VerificationUriError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unparseable(len) => write!(f, "无法解析验证 URL(长度 {len})"),
+            Self::InvalidIssuer => write!(f, "已配置的 OAuth issuer 无法解析或不是 https"),
+            Self::InsecureScheme(scheme) => {
+                write!(f, "不支持的 scheme {scheme:?}(只接受 https 或回环 http)")
+            }
+            Self::NonLoopbackHttp(host) => write!(f, "非回环主机 {host} 不允许明文 http"),
+            Self::HostMismatch { host, issuer_host } => {
+                write!(f, "主机 {host} 与已配置 issuer 主机 {issuer_host} 不同域")
+            }
+        }
+    }
+}
+
+/// 校验内核输出的设备码验证 URL:
+/// 1. scheme 只接受 https,或回环主机(localhost/127.0.0.1/[::1])上的 http;
+/// 2. 主机必须与已配置 issuer 同可注册域(issuer 为 IP/localhost 时精确匹配)。
+fn validate_verification_uri(uri: &str, issuer: &str) -> Result<(), VerificationUriError> {
+    let parsed = url::Url::parse(uri).map_err(|_| VerificationUriError::Unparseable(uri.len()))?;
+    let issuer_url = url::Url::parse(issuer).map_err(|_| VerificationUriError::InvalidIssuer)?;
+    if issuer_url.scheme() != "https" {
+        return Err(VerificationUriError::InvalidIssuer);
+    }
+    let issuer_host = host_key(&issuer_url).ok_or(VerificationUriError::InvalidIssuer)?;
+    let uri_host = host_key(&parsed).ok_or_else(|| VerificationUriError::HostMismatch {
+        host: "<missing>".to_string(),
+        issuer_host: describe_host(&issuer_host),
+    })?;
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_loopback_host(&uri_host) => {}
+        "http" => {
+            return Err(VerificationUriError::NonLoopbackHttp(describe_host(
+                &uri_host,
+            )));
+        }
+        other => return Err(VerificationUriError::InsecureScheme(other.to_string())),
+    }
+    if !hosts_share_scope(&uri_host, &issuer_host) {
+        return Err(VerificationUriError::HostMismatch {
+            host: describe_host(&uri_host),
+            issuer_host: describe_host(&issuer_host),
+        });
+    }
+    Ok(())
+}
+
 /// 触发设备码登录:后台 spawn 内核 `login --device-auth`,解析 stderr 推事件,
 /// 子进程退出后重读 auth.json 推 success/error。命令本身立即返回。
 #[tauri::command]
@@ -391,6 +541,23 @@ async fn run_device_login(app: AppHandle, program: String, home: PathBuf) {
         );
         return;
     }
+    // inject_oauth_env 已校验 issuer;这里取回同一值,作为验证 URL 的 host 白名单基准。
+    let issuer = match validated_issuer() {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(error = %e, "OAuth issuer 配置无效,登录已中止");
+            let _ = app.emit(
+                "auth-event",
+                AuthEvent {
+                    phase: "error",
+                    verification_uri: None,
+                    user_code: None,
+                    message: Some("OAuth issuer 配置无效,登录已中止".to_string()),
+                },
+            );
+            return;
+        }
+    };
     let mut child = match command.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -418,10 +585,18 @@ async fn run_device_login(app: AppHandle, program: String, home: PathBuf) {
             Ok(Some(line)) => {
                 let t = line.trim();
                 if uri.is_none() && (t.starts_with("http://") || t.starts_with("https://")) {
-                    uri = Some(t.to_string());
-                    // 完整验证 URL 常以 ?user_code=XXXX-YYYY 预填设备码,优先从中取。
-                    if code.is_none() {
-                        code = code_from_uri(t);
+                    match validate_verification_uri(t, &issuer) {
+                        Ok(()) => {
+                            uri = Some(t.to_string());
+                            // 完整验证 URL 常以 ?user_code=XXXX-YYYY 预填设备码,优先从中取。
+                            if code.is_none() {
+                                code = code_from_uri(t);
+                            }
+                        }
+                        Err(e) => {
+                            // 非法行只忽略并告警,不中断登录:后续仍可能有合法 URL。
+                            tracing::warn!(error = %e, "忽略不合规的设备码验证 URL");
+                        }
                     }
                 } else if code.is_none() && looks_like_user_code(t) {
                     code = Some(t.to_string());
@@ -624,6 +799,156 @@ mod tests {
         assert!(validate_issuer("api.qidiai.ltd").is_err());
         // https 但缺 host。
         assert!(validate_issuer("https://").is_err());
+    }
+
+    const TEST_ISSUER: &str = "https://api.qidiai.ltd";
+
+    #[test]
+    fn verification_uri_accepts_https_same_registrable_domain() {
+        // 同 host、同可注册域的子域(api ↔ accounts)、可注册域本身都放行。
+        for uri in [
+            "https://api.qidiai.ltd/activate?user_code=HYMS-CKKD",
+            "https://accounts.qidiai.ltd/activate?user_code=HYMS-CKKD",
+            "https://qidiai.ltd/activate",
+        ] {
+            assert!(
+                validate_verification_uri(uri, TEST_ISSUER).is_ok(),
+                "应放行同域 https: {uri}"
+            );
+        }
+    }
+
+    #[test]
+    fn verification_uri_rejects_http_non_loopback() {
+        // 明文 http 仅在回环主机可用;公网同域主机一律拒绝。
+        assert_eq!(
+            validate_verification_uri("http://api.qidiai.ltd/activate", TEST_ISSUER),
+            Err(VerificationUriError::NonLoopbackHttp(
+                "api.qidiai.ltd".to_string()
+            ))
+        );
+        assert!(matches!(
+            validate_verification_uri("http://accounts.qidiai.ltd/activate", TEST_ISSUER),
+            Err(VerificationUriError::NonLoopbackHttp(_))
+        ));
+        // 非 http(s) scheme 同样拒绝。
+        assert!(matches!(
+            validate_verification_uri("ftp://api.qidiai.ltd/activate", TEST_ISSUER),
+            Err(VerificationUriError::InsecureScheme(_))
+        ));
+        // 完全无法解析的行。
+        assert!(matches!(
+            validate_verification_uri("https://", TEST_ISSUER),
+            Err(VerificationUriError::Unparseable(_))
+        ));
+    }
+
+    #[test]
+    fn verification_uri_rejects_cross_domain_host() {
+        // 跨域 host 与 userinfo 混淆一律拒绝。
+        for uri in [
+            "https://evil.example/activate",
+            "https://api.qidiai.ltd@evil.example/activate",
+            "https://accounts.qidiai.ltd.evil.example:8443/activate",
+        ] {
+            assert!(
+                matches!(
+                    validate_verification_uri(uri, TEST_ISSUER),
+                    Err(VerificationUriError::HostMismatch { .. })
+                ),
+                "应拒绝跨域 host: {uri}"
+            );
+        }
+    }
+
+    #[test]
+    fn verification_uri_rejects_lookalike_suffix_host() {
+        // lookalike:把官方主机当前缀挂到攻击者域名下,不能靠字符串后缀命中。
+        assert_eq!(
+            validate_verification_uri(
+                "https://api.qidiai.ltd.evil.com/activate?user_code=HYMS-CKKD",
+                TEST_ISSUER
+            ),
+            Err(VerificationUriError::HostMismatch {
+                host: "api.qidiai.ltd.evil.com".to_string(),
+                issuer_host: "api.qidiai.ltd".to_string(),
+            })
+        );
+        for uri in [
+            "https://qidiai.ltd.evil.com/activate",
+            // 前缀粘连(notqidiai.ltd)不得命中 qidiai.ltd。
+            "https://notqidiai.ltd/activate",
+            // 跨可注册域(evil-qidiai.ltd 与 qidiai.ltd 不同)。
+            "https://evil-qidiai.ltd/activate",
+        ] {
+            assert!(
+                matches!(
+                    validate_verification_uri(uri, TEST_ISSUER),
+                    Err(VerificationUriError::HostMismatch { .. })
+                ),
+                "应拒绝 lookalike host: {uri}"
+            );
+        }
+    }
+
+    #[test]
+    fn verification_uri_allows_loopback_http_and_exact_local_host() {
+        // issuer 为 localhost/IP 时精确匹配:回环 http 放行。
+        for (issuer, uri) in [
+            (
+                "https://localhost:8443",
+                "http://localhost:3000/activate?user_code=HYMS-CKKD",
+            ),
+            ("https://127.0.0.1:8443", "http://127.0.0.1:3000/activate"),
+            ("https://[::1]:8443", "http://[::1]:3000/activate"),
+        ] {
+            assert!(
+                validate_verification_uri(uri, issuer).is_ok(),
+                "应放行回环 http: issuer={issuer} uri={uri}"
+            );
+        }
+        // 回环 http 仍须精确命中 issuer host:localhost ↔ 127.0.0.1 不互认。
+        assert!(matches!(
+            validate_verification_uri("http://localhost:3000/activate", "https://127.0.0.1:8443"),
+            Err(VerificationUriError::HostMismatch { .. })
+        ));
+        assert!(matches!(
+            validate_verification_uri("http://127.0.0.1:3000/activate", "https://localhost:8443"),
+            Err(VerificationUriError::HostMismatch { .. })
+        ));
+        // localhost.evil.com 不是回环主机,明文 http 必须拒绝。
+        assert!(matches!(
+            validate_verification_uri(
+                "http://localhost.evil.com/activate",
+                "https://localhost:8443"
+            ),
+            Err(VerificationUriError::NonLoopbackHttp(_))
+        ));
+        // 官方 issuer 下,http://localhost 与 api.qidiai.ltd 不同域,拒绝。
+        assert!(matches!(
+            validate_verification_uri("http://localhost:3000/activate", TEST_ISSUER),
+            Err(VerificationUriError::HostMismatch { .. })
+        ));
+        // issuer 自身非 https 时一律拒绝(与 validate_issuer 的 fail-closed 一致)。
+        assert_eq!(
+            validate_verification_uri(
+                "http://localhost:3000/activate",
+                "http://localhost:8443"
+            ),
+            Err(VerificationUriError::InvalidIssuer)
+        );
+    }
+
+    #[test]
+    fn valid_verification_uri_still_yields_user_code() {
+        let uri = "https://accounts.qidiai.ltd/activate?user_code=HYMS-CKKD";
+        assert!(validate_verification_uri(uri, TEST_ISSUER).is_ok());
+        // 合法 URL 仍按原逻辑从 user_code= 取码。
+        assert_eq!(code_from_uri(uri).as_deref(), Some("HYMS-CKKD"));
+        // 带 & 续接的合法 URL 同样能取码。
+        let uri2 = "https://accounts.qidiai.ltd/activate?foo=1&user_code=AB23-4CD5&bar=2";
+        assert!(validate_verification_uri(uri2, TEST_ISSUER).is_ok());
+        assert_eq!(code_from_uri(uri2).as_deref(), Some("AB23-4CD5"));
     }
 
     /// 空白 env(含纯空白/空串/未设置)回退默认 HTTPS issuer,并去尾斜杠。

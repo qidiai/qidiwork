@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Plan mode tool namespace prefix fix
 
 ### Fixed
+- 2026-12-15 发布体检低风险 P2 收口：① `.github/workflows/ci.yml` 的 `gui` job 新增 `qidiwork-cli` 测试门禁（`cargo test --manifest-path gui/src-tauri/Cargo.toml -p qidiwork-cli --no-fail-fast -j 2`，`RUST_TEST_THREADS=2` 与 `CARGO_PROFILE_DEV_DEBUGINFO=0` 与 GUI Rust tests 对齐），根因是 GUI 全量测试不覆盖 `gui/src-tauri/cli` 子 crate，cli 回归此前无 CI 拦截；② 断连系统提示改为“当前任务已中断，排队未发送的消息已清空，输入框草稿仍保留”，与 `disconnected` 实际清空队列的行为一致，消除旧文案“未发送内容会保留”的误导；③ 设备码登录 `verification_uri` 收紧为仅接受 https 或回环 http（localhost/127.0.0.1/[::1]），且 host 必须与 `QIDI_OAUTH2_ISSUER` 同可注册域（`api.qidiai.ltd` 与 `accounts.qidiai.ltd` 同域；issuer 为 IP/localhost 时精确匹配），非法行记 warning 并忽略、不中断登录。验证：`cargo test --manifest-path gui/src-tauri/Cargo.toml auth --no-fail-fast -j 2`、`cargo test --manifest-path gui/src-tauri/Cargo.toml -p qidiwork-cli -j 2`、`cd gui && npm run build`、`node gui/tests/check-acp-lifecycle.mjs`。
 - Compilation warnings: unreachable pattern, hidden lifetime, unused import, dead code
 - Ensure plan mode tools uses correct namespace prefix
 - TOML model ID with dots parsed as nested table (config.toml)
@@ -67,7 +68,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - No real test coverage measurement (tarpaulin/llvm-cov not yet run)
 - 0.1.15 was published on 2026-12-15 (installer SHA-256 `a4f022c5c2cb4d2c5017bd180270e9a86cfc10ccbb1548982ef331cb3842fbb6`); the previous `bU8q` private key was overwritten on 2026-12-10 and not recovered, so 0.1.13 / 0.1.14-test installations cannot auto-update and must install 0.1.15 manually; 0.1.15+ auto-update uses the new key
 - Recharge entry is exposed in 0.1.15, but the `pay.qidiai.ltd` production site/payment provider is not live yet; without `QIDI_PAYMENT_API_URL` / `QIDI_PAYMENT_WEB_URL` the GUI defaults to the local sandbox (see `docs/ops/recharge-sandbox.md` §8)
-- Residual P2 items: Job Object is assigned after spawn; device-auth `verification_uri` accepts `http://` and any host; updater re-hash/launch TOCTOU and manifest signature does not bind version/URL; material's own `有效期` is not modeled; disconnected notice still says unsent messages are retained while the queue is cleared
+- Residual P2 items: Job Object is assigned after spawn; updater re-hash/launch TOCTOU and manifest signature does not bind version/URL; material's own `有效期` is not modeled
 
 ## [0.1.220-alpha.4] - 2026-07-22
 

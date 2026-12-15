@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.1.17] - 2026-12-15
 
 ### Security
-- `open_bid_report` 路径校验加固（0.1.16 审计 F-1）：项目目录与报告路径先做纯路径预检（拒绝相对路径、`..`、UNC/`\\?\UNC`/设备命名空间、盘符相对路径），再拒绝符号链接/重解析点；`project_dir/标书体检报告.md` 与前端传入的报告路径都必须是常规文件且非链接/重解析点，canonical 后必须相等；补齐 symlink/junction/UNC 回归测试（7 个 opener 测试）。TOCTOU 窗口仍存在（本地文件系统视为可信；未做句柄锁定），见 Known Issues。
+- `open_bid_report` 路径校验加固（0.1.16 审计 F-1）：项目目录与报告路径先做纯路径预检（拒绝相对路径、`..`、UNC/`\\?\UNC`/设备命名空间、盘符相对路径），再拒绝符号链接/重解析点；`project_dir/标书体检报告.md` 与前端传入的报告路径都必须是常规文件且非链接/重解析点，canonical 后必须相等；补齐 symlink/junction/UNC 回归测试（opener 测试共 7 个：新增 5 + 既有 2）。TOCTOU 窗口仍存在（本地文件系统视为可信；未做句柄锁定），见 Known Issues。
 - 更新公钥预检口径统一（0.1.16 审计 F-2）：`gui/src-tauri/build.rs` 与 `tools/release/validate-update-key.py` 均要求规范标准 base64（无内部空白/URL-safe/非规范填充）、解码后 32 字节、合法压缩点且 `y < 2^255-19`、拒绝全部小阶点（身份点与 order 2/4/8）；`test_validate_update_key.py` 扩到 16 例。运行时 `verify_strict` 仍会拒绝弱公钥。
 
 ### Fixed

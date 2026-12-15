@@ -1,4 +1,4 @@
-﻿# QIDI Code 一键发布链脚本(内核 release + NSIS 安装包)
+# QIDI Code 一键发布链脚本(内核 release + NSIS 安装包)
 # 用法:在 PowerShell 里执行  .\build_release.ps1
 #   .\build_release.ps1 -SkipInstaller   仅构建内核(跳过 GUI 安装包)
 # 结果写入 build_result.txt,日志写入 build_log.txt
@@ -29,8 +29,8 @@ function Write-Result([string]$text) {
 # --- 发布预检:更新包验签公钥(硬门禁) --------------------------------
 # 公钥在客户端是 option_env!("QIDIWORK_UPDATER_PUBKEY"):为空时 updater 会
 # 静默跳过验签(见 gui/src-tauri/src/updater.rs §U.2),等于发布一个"任何人
-# 都能伪造更新包"的版本。这里在编译前就拦下:非空 + 标准 base64 + 32 字节
-# + 合法 Ed25519 公钥格式(校验逻辑与单测见 tools/release/)。
+# 都能伪造更新包"的版本。这里在编译前就拦下:非空 + 规范标准 base64 + 32 字节
+# + 合法压缩点 y<p + 非小阶点(校验逻辑与单测见 tools/release/)。
 $validateKey = Join-Path $PSScriptRoot "tools\release\validate-update-key.py"
 if (-not $env:QIDIWORK_UPDATER_PUBKEY) {
     Write-Result "FAIL - 未设置 QIDIWORK_UPDATER_PUBKEY(空公钥会让客户端跳过更新验签)"
@@ -42,7 +42,7 @@ if (-not $env:QIDIWORK_UPDATER_PUBKEY) {
 & python $validateKey
 if ($LASTEXITCODE -ne 0) {
     Write-Result "FAIL - QIDIWORK_UPDATER_PUBKEY 校验失败(见上方 python 输出)"
-    Write-Host "!!!! QIDIWORK_UPDATER_PUBKEY 不是合法的 Ed25519 公钥(base64 32 字节)"
+    Write-Host "!!!! QIDIWORK_UPDATER_PUBKEY 未通过预检(规范 base64/32 字节/y<p/非小阶点)"
     [console]::beep(400, 500)
     exit 1
 }

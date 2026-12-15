@@ -3,7 +3,7 @@
 本文说明桌面端充值入口如何连本地 `services/payment-sandbox` 与独立充值网页
 `website/qidi-pay`，以及从沙箱走到生产前必须补齐的事项。
 
-> **0.1.16 发布状态**：GUI 设置页的「充值 / 查看额度」入口已默认隐藏（`gui/src/composables/useRecharge.ts` 的 `RECHARGE_ENTRY_ENABLED = false`），因为 `pay.qidiai.ltd` 生产站点、真实支付前端与商户凭据均未就绪（域名当前无法解析）。0.1.15 曾保留暴露，普通用户点击会连本机沙箱失败；真实支付完成验收后改回 `true` 并在发布环境注入正式 `QIDI_PAYMENT_API_URL` / `QIDI_PAYMENT_WEB_URL` 即可恢复。上线前须完成 §8 与 `qidiwork-docs/交接/2026-12-15-充值生产化评估.md`。
+> **当前发布状态（0.1.17，0.1.16 起隐藏）**：GUI 设置页的「充值 / 查看额度」入口已默认隐藏（`gui/src/composables/useRecharge.ts` 的 `RECHARGE_ENTRY_ENABLED = false`），因为 `pay.qidiai.ltd` 生产站点、真实支付前端与商户凭据均未就绪（域名当前无法解析）。0.1.15 曾保留暴露，普通用户点击会连本机沙箱失败；隐藏期间外部 `qidiwork://recharge/return?...` 回跳同样被忽略（见 §5）。真实支付完成验收后改回 `true` 并在发布环境注入正式 `QIDI_PAYMENT_API_URL` / `QIDI_PAYMENT_WEB_URL` 即可恢复。上线前须完成 §8 与 `qidiwork-docs/交接/2026-12-15-充值生产化评估.md`。
 
 本文档只描述充值子系统：GUI（Rust 命令、弹窗、深链监听）、
 `services/payment-sandbox`（CORS、同源联调脚本、测试）、`website/qidi-pay`
@@ -138,6 +138,12 @@ npm run tauri dev
 - 前端（`useRecharge.ts`）监听该事件，并用 `getCurrent()` 补查一次冷启动 URL；
   同一 `order_id` 的重复回调只刷新一次，非法参数只提示「已忽略」。
 - capability 已加 `deep-link:default`（仅 `get_current`），没有放开注册/注销命令。
+- **入口隐藏期间深链回跳被忽略**：`RECHARGE_ENTRY_ENABLED = false` 时，
+  `App.vue` 不调用 `bindRechargeReturn`、也不渲染 `RechargeModal`。此时外部
+  `qidiwork://recharge/return?order_id=...` 不会触发 `recharge_refresh`，不会
+  弹窗，也不会出现「充值页面已返回」提示（静默忽略，不报错）。把开关改回
+  `true` 后恢复本节与 §6 所述监听、刷新、弹窗行为；`useRecharge.ts` 中的
+  解析与去重逻辑始终保留，只有 App 层绑定与渲染受开关门控。
 
 手工验证深链（PowerShell）：
 
@@ -179,6 +185,7 @@ Start-Process "qidiwork://recharge/return?order_id=ord_9001"
 | 「QIDI_PAYMENT_WEB_URL 在非本机地址必须使用 https」 | 生产域名必须 HTTPS 基址 |
 | 浏览器打开 404 | `QIDI_PAYMENT_WEB_URL` 未指向 `website/qidi-pay` 的部署根 |
 | 深链没有回到应用 | 协议未注册（安装包/`register_all` 失败）；确认没有其他实例占用 |
+| 深链回跳无任何反应、不弹充值窗 | 0.1.16 默认 `RECHARGE_ENTRY_ENABLED = false`，入口隐藏期间深链被有意忽略；恢复入口后才会监听并刷新额度 |
 | 回跳后额度未变 | 支付回调尚未入账；在弹窗点「刷新」或查 `/v1/wallet` |
 
 ## 8. 上生产前必须完成

@@ -13,8 +13,12 @@ import { parseRechargeReturn } from "../services/rechargeLink";
 
 /**
  * 充值入口开关（0.1.16）：生产支付尚未上线，设置页入口先隐藏。
- * 支付后端、正式地址与真实验收完成后再改回 true；深链回跳逻辑保留，
- * 不影响后续恢复入口。
+ * 支付后端、正式地址与真实验收完成后再改回 true。
+ *
+ * App.vue 同时用该开关门控深链监听与弹窗渲染：为 false 时不绑定
+ * `bindRechargeReturn`、不渲染 `RechargeModal`，外部 `qidiwork://recharge/return`
+ * 回跳被静默忽略，不会调用 `recharge_refresh`；改回 true 即恢复原行为。
+ * 下方的解析/去重纯函数与回跳处理逻辑本身不依赖开关，保留以便恢复。
  */
 export const RECHARGE_ENTRY_ENABLED = false;
 

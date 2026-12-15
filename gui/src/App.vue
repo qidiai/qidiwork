@@ -14,6 +14,7 @@ import {
   bindRechargeReturn,
   closeRecharge,
   handleRechargeReturn as refreshAfterRecharge,
+  RECHARGE_ENTRY_ENABLED,
   rechargeOpen,
   rechargeSeed,
 } from "./composables/useRecharge";
@@ -61,17 +62,22 @@ function handleRechargeReturn(orderId: string): Promise<void> {
 let unbindRecharge: (() => void) | null = null;
 
 onMounted(() => {
-  // 深链监听不依赖内核/引导:冷启动或第二实例转发都应尽快接上。
-  void (async () => {
-    try {
-      unbindRecharge = await bindRechargeReturn({
-        onReturn: handleRechargeReturn,
-        onInvalid: () => pushSystem("收到无法识别的充值回跳参数,已忽略。"),
-      });
-    } catch {
-      /* 深链插件不可用(如网页预览):充值入口仍可手动打开 */
-    }
-  })();
+  // 充值入口隐藏时不为回跳深链绑定监听:外部 qidiwork://recharge/return
+  // 直接忽略,不调用 recharge_refresh,也不会打开隐藏的充值弹窗。
+  // 入口恢复(true)后行为不变:深链监听不依赖内核/引导,冷启动或第二实例
+  // 转发都应尽快接上。
+  if (RECHARGE_ENTRY_ENABLED) {
+    void (async () => {
+      try {
+        unbindRecharge = await bindRechargeReturn({
+          onReturn: handleRechargeReturn,
+          onInvalid: () => pushSystem("收到无法识别的充值回跳参数,已忽略。"),
+        });
+      } catch {
+        /* 深链插件不可用(如网页预览):充值入口仍可手动打开 */
+      }
+    })();
+  }
   void (async () => {
     if (await shouldShowOnboarding()) {
       // 引导中:只展示 OnboardingView,不 initAgent / autoConnect。
@@ -124,7 +130,11 @@ const gridColumns = computed(() => {
     </button>
     <BidExportModal v-if="showBidExport" @close="showBidExport = false" />
     <BidHealthModal v-if="showBidHealth" @close="showBidHealth = false" />
-    <RechargeModal v-if="rechargeOpen" :initial="rechargeSeed" @close="closeRecharge" />
+    <RechargeModal
+      v-if="RECHARGE_ENTRY_ENABLED && rechargeOpen"
+      :initial="rechargeSeed"
+      @close="closeRecharge"
+    />
     <StatusBar />
     <PermissionDialog />
     <OnboardingView v-if="showOnboarding" @done="onOnboardingDone" />

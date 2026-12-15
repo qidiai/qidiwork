@@ -341,24 +341,28 @@ struct ResolvedSessionCwd {
     fallback_to_temp: bool,
 }
 
-/// 校验显式/持久化 cwd 必须是**本地绝对路径**(start/resume/recover 统一入口)。
+/// 纯路径形态校验:必须是**本地绝对路径**(不做任何文件系统访问)。
 ///
-/// 拒绝:相对路径、UNC(`\\server\share`)、VerbatimUNC(`\\?\UNC\...`)、
-/// 设备命名空间(`\\.\`、`\\?\GLOBALROOT` 等)、路径中的 `..` 分量,以及
-/// 已存在的 cwd 本身是符号链接/重解析点(junction 等,防目录逃逸)。
-/// 不做存在性强制:session/new 之后由内核校验目录可访问。
-fn validate_local_absolute_cwd(raw: &str) -> Result<PathBuf, String> {
+/// 拒绝:空串、相对路径、路径中的 `..` 分量、UNC(`\\server\share`)、
+/// VerbatimUNC(`\\?\UNC\...`)、设备命名空间(`\\.\`、`\\?\GLOBALROOT` 等)、
+/// 盘符相对(`C:foo`)与无盘符绝对路径(`\foo`)。Windows 仅接受本地盘符
+/// (`C:\`、`\\?\C:\`)。
+///
+/// 只做字符串/分量判断,不调用 canonicalize / symlink_metadata 等,因此对
+/// 被控输入(UNC 等)不会触发 SMB 或设备解析。`label` 仅用于错误文案。
+/// 供会话 cwd 与标书体检报告等入口复用。
+fn validate_local_absolute_path(raw: &str, label: &str) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("会话工作目录为空".to_string());
+        return Err(format!("{label}为空"));
     }
     let path = PathBuf::from(trimmed);
     if !path.is_absolute() {
-        return Err(format!("会话工作目录必须是绝对路径: {trimmed}"));
+        return Err(format!("{label}必须是绝对路径: {trimmed}"));
     }
     use std::path::Component;
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(format!("会话工作目录不得包含 .. 分量: {trimmed}"));
+        return Err(format!("{label}不得包含 .. 分量: {trimmed}"));
     }
     #[cfg(windows)]
     {
@@ -370,15 +374,26 @@ fn validate_local_absolute_cwd(raw: &str) -> Result<PathBuf, String> {
                 Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {}
                 _ => {
                     return Err(format!(
-                        "会话工作目录必须是本地绝对路径(拒绝 UNC/设备路径): {trimmed}"
+                        "{label}必须是本地绝对路径(拒绝 UNC/设备路径): {trimmed}"
                     ));
                 }
             },
             _ => {
-                return Err(format!("会话工作目录必须是带盘符的本地绝对路径: {trimmed}"));
+                return Err(format!("{label}必须是带盘符的本地绝对路径: {trimmed}"));
             }
         }
     }
+    Ok(path)
+}
+
+/// 校验显式/持久化 cwd 必须是**本地绝对路径**(start/resume/recover 统一入口)。
+///
+/// 先做纯路径预检(见 [`validate_local_absolute_path`]),再拒绝已存在的 cwd
+/// 本身是符号链接/重解析点(junction 等,防目录逃逸)。
+/// 不做存在性强制:session/new 之后由内核校验目录可访问。
+fn validate_local_absolute_cwd(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    let path = validate_local_absolute_path(trimmed, "会话工作目录")?;
     if std::fs::symlink_metadata(&path).is_ok_and(|m| is_reparse_or_symlink(&m)) {
         return Err(format!("会话工作目录不能是符号链接或重解析点: {trimmed}"));
     }
@@ -1696,8 +1711,32 @@ pub async fn open_external_url(url: String) -> Result<(), String> {
     tauri_plugin_opener::open_url(&url, None::<&str>).map_err(|e| format!("打开链接失败: {e}"))
 }
 
+/// 要求 `path` 是已存在的**常规文件**，且本身不是符号链接/Windows 重解析点。
+///
+/// 用 `symlink_metadata`（不解引用）检查：链接即使指向常规文件也拒绝，
+/// 避免 `is_file()` / canonicalize 把"经链接指向别处"误判为合法。`label`
+/// 仅用于错误文案。
+fn ensure_regular_file_not_link(path: &Path, label: &str) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("{label}不存在或不可访问({}): {e}", path.display()))?;
+    if is_reparse_or_symlink(&meta) {
+        return Err(format!(
+            "{label}不能是符号链接或重解析点: {}",
+            path.display()
+        ));
+    }
+    if !meta.is_file() {
+        return Err(format!("{label}不是常规文件: {}", path.display()));
+    }
+    Ok(())
+}
+
 /// 校验并返回可打开的体检报告路径：必须是 `project_dir/标书体检报告.md` 的
-/// 规范化结果，且为常规文件；拒绝项目目录之外或经链接指向别处的路径。
+/// 规范化结果，且项目目录、报告文件与报告路径均不得是符号链接/重解析点。
+///
+/// 顺序：先做纯路径预检（[`validate_local_absolute_path`]），再检查链接/常规
+/// 文件，最后才 canonicalize 并比较；被控前端传入 UNC/设备路径时不会触发
+/// 任何文件系统解析（避免 SMB）。
 pub fn resolve_bid_report_path(project_dir: &str, report_path: &str) -> Result<PathBuf, String> {
     let dir = project_dir.trim();
     let report = report_path.trim();
@@ -1707,16 +1746,35 @@ pub fn resolve_bid_report_path(project_dir: &str, report_path: &str) -> Result<P
     if report.is_empty() {
         return Err("报告路径为空".to_string());
     }
-    let dir_path = std::fs::canonicalize(dir).map_err(|e| format!("项目目录无效: {e}"))?;
-    let expected = std::fs::canonicalize(dir_path.join(office::bid::audit::DEFAULT_REPORT_FILE))
-        .map_err(|e| format!("报告文件无效: {e}"))?;
+    // 1) 纯路径预检：本地绝对路径，拒绝相对/..、UNC/VerbatimUNC/设备路径。
+    let dir_path = validate_local_absolute_path(dir, "项目目录")?;
+    let report_path_buf = validate_local_absolute_path(report, "报告路径")?;
+
+    // 2) 项目目录本身不得是符号链接/junction（否则“项目目录”可整体指向别处）。
+    let dir_meta =
+        std::fs::symlink_metadata(&dir_path).map_err(|e| format!("项目目录无效: {e}"))?;
+    if is_reparse_or_symlink(&dir_meta) {
+        return Err(format!(
+            "项目目录不能是符号链接或重解析点: {}",
+            dir_path.display()
+        ));
+    }
+    if !dir_meta.is_dir() {
+        return Err(format!("项目目录不是目录: {}", dir_path.display()));
+    }
+
+    // 3) 固定的报告文件与前端传入的报告路径都必须是常规文件且非链接/重解析点。
+    let expected_path = dir_path.join(office::bid::audit::DEFAULT_REPORT_FILE);
+    ensure_regular_file_not_link(&expected_path, "标书体检报告")?;
+    ensure_regular_file_not_link(&report_path_buf, "报告路径")?;
+
+    // 4) 预检全部通过后才 canonicalize：规范化后必须与项目目录下的报告文件一致。
+    let expected =
+        std::fs::canonicalize(&expected_path).map_err(|e| format!("报告文件无效: {e}"))?;
     let actual =
-        std::fs::canonicalize(report).map_err(|e| format!("报告文件无效: {e}"))?;
+        std::fs::canonicalize(&report_path_buf).map_err(|e| format!("报告文件无效: {e}"))?;
     if actual != expected {
         return Err("只允许打开项目目录下的标书体检报告".to_string());
-    }
-    if !actual.is_file() {
-        return Err("报告文件不存在或不是文件".to_string());
     }
     Ok(actual)
 }
@@ -1767,11 +1825,80 @@ mod opener_narrow_tests {
         }
     }
 
+    /// 测试临时目录（Drop 时递归清理；断言失败也不留垃圾）。
+    /// 所有链接/目标都建在同一临时根下，清理不会触及根之外的任何路径。
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("qidiwork-open-report-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// 创建**文件**符号链接；Windows 无权限(1314)时走统一 skip 计数并返回 false，
+    /// 其他失败（环境异常）直接 panic，不静默假绿。
+    #[cfg(windows)]
+    fn symlink_file_or_skip(link: &Path, target: &Path, label: &str) -> bool {
+        match std::os::windows::fs::symlink_file(target, link) {
+            Ok(()) => true,
+            Err(e) if e.raw_os_error() == Some(1314) => {
+                crate::test_support::skip_permission_test(label);
+                false
+            }
+            Err(e) => panic!("{label}: 创建文件符号链接失败: {e}"),
+        }
+    }
+
+    /// 创建**文件**符号链接；其他失败直接 panic，不静默假绿。
+    #[cfg(unix)]
+    fn symlink_file_or_skip(link: &Path, target: &Path, label: &str) -> bool {
+        match std::os::unix::fs::symlink(target, link) {
+            Ok(()) => true,
+            Err(e) => panic!("{label}: 创建文件符号链接失败: {e}"),
+        }
+    }
+
+    /// 创建**目录**符号链接/junction（Windows 优先 junction，无需提权）。
+    /// 无法创建时走统一 skip 计数并返回 false。
+    #[cfg(windows)]
+    fn symlink_dir_or_skip(link: &Path, target: &Path, label: &str) -> bool {
+        if crate::test_support::create_junction(link, target) {
+            return true;
+        }
+        if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+            return true;
+        }
+        crate::test_support::skip_permission_test(label);
+        false
+    }
+
+    /// 创建**目录**符号链接；失败直接 panic，不静默假绿。
+    #[cfg(unix)]
+    fn symlink_dir_or_skip(link: &Path, target: &Path, label: &str) -> bool {
+        match std::os::unix::fs::symlink(target, link) {
+            Ok(()) => true,
+            Err(e) => panic!("{label}: 创建目录符号链接失败: {e}"),
+        }
+    }
+
     #[test]
     fn bid_report_path_must_be_project_report_file() {
-        let dir =
-            std::env::temp_dir().join(format!("qidiwork-open-report-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let root = TempDir::new("basic");
+        let dir = root.path().join("proj");
         std::fs::create_dir_all(&dir).unwrap();
         let report = dir.join(office::bid::audit::DEFAULT_REPORT_FILE);
         std::fs::write(&report, "# report").unwrap();
@@ -1786,12 +1913,20 @@ mod opener_narrow_tests {
             "项目目录内非默认报告文件应拒绝"
         );
 
-        let outside =
-            std::env::temp_dir().join(format!("qidiwork-open-outside-{}.md", std::process::id()));
+        let outside = root.path().join("outside.md");
         std::fs::write(&outside, "x").unwrap();
         assert!(
             resolve_bid_report_path(&dir.to_string_lossy(), &outside.to_string_lossy()).is_err(),
             "项目目录外文件应拒绝"
+        );
+
+        // 项目目录不是目录（是普通文件）时拒绝。
+        let file_as_dir = root.path().join("not-a-dir");
+        std::fs::write(&file_as_dir, "x").unwrap();
+        assert!(
+            resolve_bid_report_path(&file_as_dir.to_string_lossy(), &report.to_string_lossy())
+                .is_err(),
+            "项目目录是文件时应拒绝"
         );
 
         let _ = std::fs::remove_file(&report);
@@ -1800,7 +1935,220 @@ mod opener_narrow_tests {
             "报告缺失时应拒绝"
         );
 
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_file(&outside);
+        // 报告位置被目录占用（非常规文件）时拒绝。
+        std::fs::create_dir_all(&report).unwrap();
+        assert!(
+            resolve_bid_report_path(&dir.to_string_lossy(), &report.to_string_lossy()).is_err(),
+            "报告位置是目录时应拒绝"
+        );
+    }
+
+    /// F-1 核心：项目目录下的默认报告文件若是指向项目外 `.cmd` 的符号链接，
+    /// 必须被拒绝（旧实现 canonicalize 后与自身比较，会放行并交给系统 opener）。
+    #[test]
+    fn bid_report_rejects_symlinked_report_file() {
+        let root = TempDir::new("report-link");
+        let proj = root.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let report = proj.join(office::bid::audit::DEFAULT_REPORT_FILE);
+        let evil_cmd = outside.join("evil.cmd");
+        std::fs::write(&evil_cmd, "@echo pwned").unwrap();
+        if !symlink_file_or_skip(&report, &evil_cmd, "bid report symlink to outside cmd") {
+            return;
+        }
+
+        let err = resolve_bid_report_path(&proj.to_string_lossy(), &report.to_string_lossy())
+            .unwrap_err();
+        assert!(
+            err.contains("符号链接") || err.contains("重解析点"),
+            "指向项目外 .cmd 的报告链接应被拒绝: {err}"
+        );
+        assert!(
+            !err.contains("只允许打开项目目录下"),
+            "应在链接预检阶段拒绝，而不是 canonicalize 比较: {err}"
+        );
+        // 显式传链接指向的真实目标（项目外 .cmd）也不能作为报告路径打开。
+        assert!(
+            resolve_bid_report_path(&proj.to_string_lossy(), &evil_cmd.to_string_lossy()).is_err(),
+            "项目外 .cmd 不得作为报告路径"
+        );
+    }
+
+    /// 报告路径本身是符号链接（指向项目外 `.txt` 或指向项目内合法报告）也拒绝：
+    /// 报告路径必须是常规文件，不允许经链接间接指向。
+    #[test]
+    fn bid_report_rejects_symlinked_report_path() {
+        let root = TempDir::new("report-path-link");
+        let proj = root.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let report = proj.join(office::bid::audit::DEFAULT_REPORT_FILE);
+        std::fs::write(&report, "# report").unwrap();
+
+        let evil_txt = outside.join("evil.txt");
+        std::fs::write(&evil_txt, "not a report").unwrap();
+        let link_outside = proj.join("alias-outside.md");
+        if !symlink_file_or_skip(
+            &link_outside,
+            &evil_txt,
+            "bid report path symlink to outside txt",
+        ) {
+            return;
+        }
+        let err = resolve_bid_report_path(&proj.to_string_lossy(), &link_outside.to_string_lossy())
+            .unwrap_err();
+        assert!(
+            err.contains("符号链接") || err.contains("重解析点"),
+            "指向项目外 .txt 的报告路径链接应被拒绝: {err}"
+        );
+
+        let link_inside = proj.join("alias-inside.md");
+        if !symlink_file_or_skip(
+            &link_inside,
+            &report,
+            "bid report path symlink to inside report",
+        ) {
+            return;
+        }
+        let err = resolve_bid_report_path(&proj.to_string_lossy(), &link_inside.to_string_lossy())
+            .unwrap_err();
+        assert!(
+            err.contains("符号链接") || err.contains("重解析点"),
+            "指向项目内报告的符号链接路径同样应被拒绝: {err}"
+        );
+    }
+
+    /// 项目目录本身是符号链接/junction 时拒绝（即使目录内报告是常规文件）。
+    #[test]
+    fn bid_report_rejects_linked_project_dir() {
+        let root = TempDir::new("project-dir-link");
+        let target = root.path().join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let report = target.join(office::bid::audit::DEFAULT_REPORT_FILE);
+        std::fs::write(&report, "# report").unwrap();
+        let alias = root.path().join("alias");
+        if !symlink_dir_or_skip(&alias, &target, "bid report project dir junction") {
+            return;
+        }
+
+        // junction/symlink 目录入口一律拒绝。
+        let alias_report = alias.join(office::bid::audit::DEFAULT_REPORT_FILE);
+        let err =
+            resolve_bid_report_path(&alias.to_string_lossy(), &alias_report.to_string_lossy())
+                .unwrap_err();
+        assert!(
+            err.contains("项目目录") && (err.contains("符号链接") || err.contains("重解析点")),
+            "项目目录是链接时应拒绝: {err}"
+        );
+        // 报告路径写成真实目标同样不因项目目录别名被 canonicalize 放行。
+        let err = resolve_bid_report_path(&alias.to_string_lossy(), &report.to_string_lossy())
+            .unwrap_err();
+        assert!(
+            err.contains("项目目录") && (err.contains("符号链接") || err.contains("重解析点")),
+            "项目目录别名不得被 canonicalize 放行: {err}"
+        );
+        // 对照：真实项目目录 + 真实报告可通过。
+        assert!(
+            resolve_bid_report_path(&target.to_string_lossy(), &report.to_string_lossy()).is_ok(),
+            "真实项目目录应通过"
+        );
+    }
+
+    /// 本地绝对路径预检：相对路径、`..`、UNC、`\\?\UNC`、设备命名空间一律拒绝，
+    /// 且必须在任何文件系统访问之前拒绝（UNC 不触发 SMB；错误不是 OS 错误文案）。
+    #[test]
+    fn bid_report_rejects_unc_device_parent_and_relative_paths() {
+        let valid_report = if cfg!(windows) {
+            r"C:\proj\标书体检报告.md"
+        } else {
+            "/proj/标书体检报告.md"
+        };
+        for bad_dir in [
+            r"\\server\share",
+            r"\\?\UNC\server\share",
+            r"\\.\C:\Windows",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1",
+            "relative/proj",
+            ".",
+            "..",
+        ] {
+            let err = resolve_bid_report_path(bad_dir, valid_report).unwrap_err();
+            assert!(
+                err.contains("项目目录"),
+                "应以项目目录预检错误拒绝 {bad_dir}: {err}"
+            );
+            assert!(
+                !err.contains("无效") && !err.contains("不存在") && !err.contains("不可访问"),
+                "应在路径预检阶段拒绝，不得落到文件系统访问: {bad_dir} -> {err}"
+            );
+        }
+
+        let root = TempDir::new("precheck");
+        let proj = root.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let report = proj.join(office::bid::audit::DEFAULT_REPORT_FILE);
+        std::fs::write(&report, "# report").unwrap();
+        let valid_dir = proj.to_string_lossy().to_string();
+        let parent_escape = proj.join("..").join("evil.md");
+        #[allow(unused_mut)]
+        let mut bad_reports = vec![
+            r"\\server\share\evil.md".to_string(),
+            r"\\?\UNC\server\share\evil.md".to_string(),
+            r"\\.\C:\Windows\win.ini".to_string(),
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\evil.md".to_string(),
+            "relative/report.md".to_string(),
+            ".".to_string(),
+            "..".to_string(),
+            parent_escape.to_string_lossy().to_string(),
+        ];
+        #[cfg(windows)]
+        {
+            // 盘符相对(C:report.md)与无盘符绝对路径(\report.md)也必须拒绝。
+            bad_reports.push(r"C:report.md".to_string());
+            bad_reports.push(r"\report.md".to_string());
+        }
+        for bad_report in bad_reports {
+            let err = resolve_bid_report_path(&valid_dir, &bad_report).unwrap_err();
+            assert!(
+                err.contains("报告路径"),
+                "应以报告路径预检错误拒绝 {bad_report}: {err}"
+            );
+            assert!(
+                !err.contains("无效") && !err.contains("不存在") && !err.contains("不可访问"),
+                "应在路径预检阶段拒绝，不得落到文件系统访问: {bad_report} -> {err}"
+            );
+        }
+        // 对照：合法路径在同一夹具下通过。
+        assert!(
+            resolve_bid_report_path(&valid_dir, &report.to_string_lossy()).is_ok(),
+            "合法项目目录与报告路径应通过"
+        );
+    }
+
+    /// `open_bid_report` 入口可接受路径（端到端校验段）：合法项目目录 + 默认报告
+    /// 文件应通过命令所用的解析函数并得到 canonical 报告路径；系统 opener 调用
+    /// 不在单测中执行（避免真的打开外部应用）。
+    #[test]
+    fn open_bid_report_accepts_valid_project_report_path_without_opening() {
+        let root = TempDir::new("open-e2e");
+        let proj = root.path().join("项目目录");
+        std::fs::create_dir_all(&proj).unwrap();
+        let report = proj.join(office::bid::audit::DEFAULT_REPORT_FILE);
+        std::fs::write(&report, "# 标书体检报告\n").unwrap();
+
+        // 与 open_bid_report 收到的两个 String 参数同形；命令第一步即调用本函数。
+        let project_dir = proj.to_string_lossy().to_string();
+        let report_path = report.to_string_lossy().to_string();
+        let resolved = resolve_bid_report_path(&project_dir, &report_path)
+            .expect("合法项目报告路径应被 open_bid_report 接受");
+        assert_eq!(resolved, std::fs::canonicalize(&report).unwrap());
+        assert_eq!(
+            resolved.file_name().and_then(|n| n.to_str()),
+            Some(office::bid::audit::DEFAULT_REPORT_FILE)
+        );
+        assert!(resolved.is_absolute() && resolved.is_file());
     }
 }

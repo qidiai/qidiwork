@@ -5,12 +5,16 @@
   - 公钥 = 标准 base64(解码后 **32 字节** Ed25519 raw 公钥);
   - 编译期经 `option_env!("QIDIWORK_UPDATER_PUBKEY")` 注入,为空则跳过验签。
 
-本脚本在 build_release.ps1 最前面执行,拦下三类会让"发布出去的客户端永远
-验签失败 / 静默降级为不验签"的错误:
+本脚本在 build_release.ps1 最前面执行,拦下会让"发布出去的客户端永远验签
+失败 / 静默降级为不验签"的错误:
   1. 环境变量缺失或为空(客户端会降级为不验签,而不是报错);
-  2. 不是标准 base64 / 解码后不是 32 字节;
-  3. 32 字节不是合法的 Ed25519 压缩点(例如带 URL-safe 字符、随机串、
-     或身份点等弱公钥)。
+  2. 不是规范标准 base64(拒绝内部空白、URL-safe 字母表、非规范填充位/填充);
+  3. 解码后不是 32 字节;
+  4. 不是合法的 Ed25519 压缩点(y >= 2^255-19 非规范、模平方无解、
+     x 符号位与解不一致);
+  5. 公钥是小阶点/弱公钥(身份点或 order 2/4/8,即 8*P == O)。
+
+门禁口径与 gui/src-tauri/build.rs 的 validate_pubkey 一致。
 
 用法:
     python tools/release/validate-update-key.py                 # 读环境变量
@@ -37,9 +41,42 @@ _P = 2**255 - 19
 _D = (-121665 * pow(121666, _P - 2, _P)) % _P
 _SQRT_M1 = pow(2, (_P - 1) // 4, _P)
 
+# ---- 8 阶挠子群判定(扩展坐标,纯 stdlib) ----
+# 曲线: -x^2 + y^2 = 1 + d*x^2*y^2(a = -1)。
+# 扩展坐标 (X:Y:Z:T) 满足 x = X/Z、y = Y/Z、T = X*Y/Z;
+# 加法用 a = -1 的完备公式,可直接用于倍点。
+
+
+def _edwards_add(p1: tuple[int, int, int, int], p2: tuple[int, int, int, int]):
+    """扩展坐标下的 twisted Edwards 点加法(a = -1 完备公式)。"""
+    x1, y1, z1, t1 = p1
+    x2, y2, z2, t2 = p2
+    a = ((y1 - x1) * (y2 - x2)) % _P
+    b = ((y1 + x1) * (y2 + x2)) % _P
+    c = (2 * _D * t1 * t2) % _P
+    d = (2 * z1 * z2) % _P
+    e = (b - a) % _P
+    f = (d - c) % _P
+    g = (d + c) % _P
+    h = (b + a) % _P
+    return ((e * f) % _P, (g * h) % _P, (f * g) % _P, (e * h) % _P)
+
+
+def _edwards_mul_by_cofactor(point: tuple[int, int, int, int]):
+    """8*P:连续倍点三次。8*P == O 当且仅当 P 属于 8 阶挠子群。"""
+    for _ in range(3):
+        point = _edwards_add(point, point)
+    return point
+
+
+def _edwards_is_identity(point: tuple[int, int, int, int]) -> bool:
+    """射影坐标下是否为无穷远/单位元 (0:1:1:0)。"""
+    x, y, z, _t = point
+    return x % _P == 0 and (y - z) % _P == 0
+
 
 def _is_valid_ed25519_public_key(raw: bytes) -> tuple[bool, str]:
-    """校验 32 字节是否为合法的 Ed25519 压缩公钥(压缩 Edwards 点)。"""
+    """校验 32 字节是否为合法、规范且非小阶的 Ed25519 压缩公钥。"""
     if len(raw) != KEY_LEN:
         return False, f"解码后长度是 {len(raw)} 字节,应为 {KEY_LEN}"
 
@@ -68,6 +105,15 @@ def _is_valid_ed25519_public_key(raw: bytes) -> tuple[bool, str]:
 
     if x == 0 and sign == 1:
         return False, "x 符号位与解不一致(非规范编码)"
+
+    # RFC 8032:按符号位取 x(奇数 x 对应 sign = 1)。
+    if (x & 1) != sign:
+        x = (-x) % _P
+
+    # 拒绝全部 8 个小阶点(身份点已在上面单独拦下,这里覆盖 order 2/4/8)。
+    point = (x, y, 1, (x * y) % _P)
+    if _edwards_is_identity(_edwards_mul_by_cofactor(point)):
+        return False, "公钥是弱密钥(小阶点:order 2/4/8,8*P 为单位元),拒绝使用"
 
     return True, ""
 

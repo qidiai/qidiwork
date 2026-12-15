@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """tools/release/validate-update-key.py 的自测(纯 stdlib,不联网)。
 
-覆盖:合法 RFC 8032 公钥、环境变量缺失/为空、非 base64、长度错误、
-URL-safe 字母表、非规范 y 编码、身份点、命令行 --key/--env/退出码。
+覆盖:合法 RFC 8032 / 生产 Emmi2 公钥、环境变量缺失/为空、非 base64、
+内部空白、非规范 base64 填充位、长度错误、URL-safe 字母表、非规范 y 编码
+(y=p / p+1 / p+3)、身份点、全部 8 个小阶点(order 2/4/8)、
+命令行 --key/--env/退出码。
 
 用法:
     python tools/release/test_validate_update_key.py
@@ -32,6 +34,34 @@ RFC8032_PUBKEY_RAW = bytes.fromhex(
 RFC8032_PUBKEY_B64 = base64.b64encode(RFC8032_PUBKEY_RAW).decode("ascii")
 IDENTITY_B64 = base64.b64encode(b"\x01" + b"\x00" * 31).decode("ascii")
 
+# 生产更新公钥(0.1.15 起,见 docs/ops/updater.md §11)。
+PROD_PUBKEY_B64 = "Emmi2NzeKgdGLCy93wHoUgQlJEwtztu4y+lK3SPEebU="
+
+_P = 2**255 - 19
+# 非规范 y:y = p+1(7v////...)与 y = p+3(8P////...)。后者约简后是合法非弱点
+# y=3,专门证明 y < p 门禁不是靠小阶点检查兜底。
+NON_CANONICAL_Y_P1_B64 = base64.b64encode((_P + 1).to_bytes(32, "little")).decode(
+    "ascii"
+)
+NON_CANONICAL_Y_P3_B64 = base64.b64encode((_P + 3).to_bytes(32, "little")).decode(
+    "ascii"
+)
+
+# 8 阶挠子群:单位元(上面的 IDENTITY_B64)+ 1 个 order 2 + 2 个 order 4 +
+# 4 个 order 8 = 8 个点。order 8 样本由非挠曲线点乘基群阶 L 投影得到
+# (k=1,3,5,7 倍);order 4 为 y=0、x=±sqrt(-1) 的两个符号编码。
+ORDER2_B64 = base64.b64encode((_P - 1).to_bytes(32, "little")).decode("ascii")
+ORDER4_B64 = (
+    base64.b64encode(bytes(32)).decode("ascii"),
+    base64.b64encode(b"\x00" * 31 + b"\x80").decode("ascii"),
+)
+ORDER8_B64 = (
+    "xxdqcD1N2E+6PAt2DRBnDyogU/osOczGTsf9d5KsA3o=",
+    "JuiVj8KyJ7BFw/SJ8u+Y8NXfrAXTxjM5sTgCiG1T/AU=",
+    "JuiVj8KyJ7BFw/SJ8u+Y8NXfrAXTxjM5sTgCiG1T/IU=",
+    "xxdqcD1N2E+6PAt2DRBnDyogU/osOczGTsf9d5KsA/o=",
+)
+
 CASES = []
 
 
@@ -43,6 +73,13 @@ def case(fn):
 @case
 def valid_rfc8032_key() -> None:
     ok, message = validate_update_key.validate(RFC8032_PUBKEY_B64)
+    assert ok, message
+    assert "32" in message
+
+
+@case
+def production_emmi2_key_accepted() -> None:
+    ok, message = validate_update_key.validate(PROD_PUBKEY_B64)
     assert ok, message
     assert "32" in message
 
@@ -77,6 +114,28 @@ def non_base64_rejected() -> None:
 
 
 @case
+def internal_whitespace_rejected() -> None:
+    value = RFC8032_PUBKEY_B64[:10] + " " + RFC8032_PUBKEY_B64[10:]
+    ok, message = validate_update_key.validate(value)
+    assert not ok
+    assert "空白" in message
+
+
+@case
+def non_canonical_base64_padding_bits_rejected() -> None:
+    # 32 字节 base64 的最后一个数据字符带 2 个未使用位;把值改大 1 仍是合法
+    # 字符、b64decode 也解出同一串字节,但不是规范编码,必须拒绝。
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    idx = alphabet.index(RFC8032_PUBKEY_B64[-2])
+    assert idx % 4 == 0, "RFC 8032 样本的尾部位应全 0"
+    mutated = RFC8032_PUBKEY_B64[:-2] + alphabet[idx + 1] + "="
+    assert base64.b64decode(mutated) == RFC8032_PUBKEY_RAW
+    ok, message = validate_update_key.validate(mutated)
+    assert not ok
+    assert "非规范" in message
+
+
+@case
 def url_safe_alphabet_rejected() -> None:
     # 把标准表里的 '+' '/' 换成 '-' '_' 后长度仍是 32 字节,但字母表不对。
     raw = b"\xfb" * 32
@@ -98,12 +157,15 @@ def wrong_length_rejected() -> None:
 
 @case
 def non_canonical_y_rejected() -> None:
-    # y = p 是非规范编码(应等价于 y = 0),字节串本身仍是 32 字节。
-    p = 2**255 - 19
-    value = base64.b64encode(p.to_bytes(32, "little")).decode("ascii")
-    ok, message = validate_update_key.validate(value)
-    assert not ok
-    assert "非规范" in message
+    # y = p / p+1 / p+3 都是非规范编码,字节串本身仍是 32 字节。
+    for value, label in (
+        (base64.b64encode(_P.to_bytes(32, "little")).decode("ascii"), "y=p"),
+        (NON_CANONICAL_Y_P1_B64, "y=p+1"),
+        (NON_CANONICAL_Y_P3_B64, "y=p+3"),
+    ):
+        ok, message = validate_update_key.validate(value)
+        assert not ok, f"{label} 不应通过"
+        assert "非规范" in message, f"{label}: {message}"
 
 
 @case
@@ -111,6 +173,45 @@ def identity_point_rejected() -> None:
     ok, message = validate_update_key.validate(IDENTITY_B64)
     assert not ok
     assert "身份点" in message
+
+
+@case
+def non_canonical_x_sign_rejected() -> None:
+    # y = 1 时 x 只能为 0,符号位必须为 0;把最高位置 1 是非规范编码。
+    value = base64.b64encode(b"\x01" + b"\x00" * 30 + b"\x80").decode("ascii")
+    ok, message = validate_update_key.validate(value)
+    assert not ok
+    assert "符号位" in message, message
+
+
+@case
+def small_order_2_4_8_points_rejected() -> None:
+    # 身份点之外的全部 7 个挠点(8 阶挠子群共 8 个点)。
+    ok, message = validate_update_key.validate(ORDER2_B64)
+    assert not ok, "order 2 不应通过"
+    assert "弱密钥" in message, message
+    for value in ORDER4_B64:
+        ok, message = validate_update_key.validate(value)
+        assert not ok, f"order 4 不应通过: {value}"
+        assert "弱密钥" in message, message
+    for value in ORDER8_B64:
+        ok, message = validate_update_key.validate(value)
+        assert not ok, f"order 8 不应通过: {value}"
+        assert "弱密钥" in message, message
+
+
+@case
+def torsion_samples_cover_eight_distinct_points() -> None:
+    # 防止样本重复导致漏测:8 个编码互不相同,且都解出 32 字节。
+    torsions = (
+        IDENTITY_B64,
+        ORDER2_B64,
+        *ORDER4_B64,
+        *ORDER8_B64,
+    )
+    assert len(set(torsions)) == 8
+    for value in torsions:
+        assert len(base64.b64decode(value)) == 32
 
 
 @case

@@ -1,7 +1,7 @@
 {
   "name": "qidiwork-gui",
   "private": true,
-  "version": "0.1.16",
+  "version": "0.1.17",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -14,7 +14,6 @@
     "@tauri-apps/plugin-deep-link": "^2.6.3",
     "@tauri-apps/plugin-dialog": "^2.9.0",
     "@tauri-apps/plugin-notification": "^2.4.0",
-    "@tauri-apps/plugin-opener": "^2.5.5",
     "docx-preview": "^0.4.0",
     "dompurify": "^3.5.1",
     "jszip": "^3.10.2",

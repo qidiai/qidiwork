@@ -10,6 +10,8 @@
 // 4. 沙箱身份标识(QIDI_PAYMENT_SANDBOX_TOKEN / X-Mock-User / sandbox 标记)
 //    与插件/权限配置齐全;
 // 5. 票据不进入返回体或日志。
+// 6. 充值入口开关 RECHARGE_ENTRY_ENABLED 同时门控深链绑定与弹窗渲染,
+//    隐藏期间外部回跳被忽略(不刷新额度、不弹窗)。
 //
 // 用法:node gui/tests/check-recharge-contract.mjs
 
@@ -469,6 +471,62 @@ section("App.vue 绑定深链并渲染弹窗", () => {
   assert.ok(app.includes("refreshAfterRecharge"), "App.vue 未在回跳后刷新额度");
   assert.ok(app.includes("<RechargeModal"), "App.vue 未渲染充值弹窗");
   assert.ok(app.includes("rechargeOpen"), "App.vue 未管理弹窗开关");
+});
+
+section("充值入口开关同时门控深链绑定与弹窗渲染", () => {
+  const app = read("gui/src/App.vue");
+  const composable = read("gui/src/composables/useRecharge.ts");
+
+  // 开关由 useRecharge 导出，true/false 均可；契约只约束门控关系，
+  // 这样恢复入口时只需改开关值，不必改测试。
+  assert.ok(
+    /export const RECHARGE_ENTRY_ENABLED\s*=\s*(?:true|false);/.test(composable),
+    "useRecharge 应导出布尔开关 RECHARGE_ENTRY_ENABLED",
+  );
+  assert.ok(
+    /import\s*\{[\s\S]*?\bRECHARGE_ENTRY_ENABLED\b[\s\S]*?\}\s*from\s*["']\.\/composables\/useRecharge["']/.test(
+      app,
+    ),
+    "App.vue 必须从 useRecharge 引入 RECHARGE_ENTRY_ENABLED",
+  );
+
+  // 深链绑定必须包在 if (RECHARGE_ENTRY_ENABLED) 分支内，且 enabled=true 时
+  // 仍交给 handleRechargeReturn 并保留 onInvalid 兜底（行为不变）。
+  const guard = app.match(
+    /if\s*\(\s*RECHARGE_ENTRY_ENABLED\s*\)\s*\{\s*void\s*\(async\s*\(\)\s*=>\s*\{([\s\S]*?)\n\s*\}\)\(\);/,
+  );
+  assert.ok(guard, "App.vue 未用 if (RECHARGE_ENTRY_ENABLED) 门控深链绑定");
+  assert.ok(
+    guard[1].includes("bindRechargeReturn("),
+    "bindRechargeReturn 必须在 RECHARGE_ENTRY_ENABLED 分支内绑定",
+  );
+  assert.ok(
+    /onReturn:\s*handleRechargeReturn/.test(guard[1]),
+    "enabled=true 时回跳仍应交给 handleRechargeReturn（行为不变）",
+  );
+  assert.ok(
+    /onInvalid:/.test(guard[1]),
+    "enabled=true 时仍应保留非法深链提示",
+  );
+  // 反向保护：全文件只能有一个 bindRechargeReturn 调用点，确保隐藏期间没有
+  // 开关之外的裸绑定。
+  assert.equal(
+    (app.match(/\bbindRechargeReturn\(/g) ?? []).length,
+    1,
+    "bindRechargeReturn 只能有一个调用点（严格位于开关分支内）",
+  );
+
+  // 弹窗渲染同样受开关控制：v-if 必须同时包含开关与 rechargeOpen。
+  const modalTag = app.match(/<RechargeModal\b[^>]*\/>/)?.[0] ?? "";
+  assert.ok(modalTag, "App.vue 未渲染充值弹窗");
+  assert.ok(
+    /\bv-if="RECHARGE_ENTRY_ENABLED\s*&&\s*rechargeOpen"/.test(modalTag),
+    "RechargeModal 必须以 RECHARGE_ENTRY_ENABLED && rechargeOpen 渲染",
+  );
+  assert.ok(
+    !/<RechargeModal\b[^>]*\bv-if="rechargeOpen"/.test(app),
+    "不得在开关未开启时直接按 rechargeOpen 渲染充值弹窗",
+  );
 });
 
 console.log("\n充值契约检查通过。");

@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - ACP permission requests wait indefinitely for an explicit response; the session's prompt budget pauses while waiting (replaces the 120s timeout-to-reject that forced users to stay at the computer)
 - GUI close button minimizes to tray instead of exiting; in-flight agent tasks keep running (tray menu: show window / quit)
 - Release chain can optionally sign the installer via SignPath (tooling complete, 7/7 self-tests; SignPath Foundation application was rejected on visibility grounds 2026-11-22, route pending — see docs/ops/code-signing.md); download center and README now state the honest "signing in progress" status
+- Release version unified at `0.1.15` across `gui/src-tauri/Cargo.toml`, `gui/src-tauri/cli/Cargo.toml`, `gui/package.json`, `gui/package-lock.json` and `gui/src-tauri/Cargo.lock`; `version_sync` guards the five-way match and normalizes Windows CRLF checkouts
+- Update-signing key rotation: 0.1.15 binaries embed the new key while the 0.1.15 manifest must be signed with the previous key so existing 0.1.13 / 0.1.14-test clients can verify it (see `docs/ops/updater.md` §11)
 
 ### Security
 - Four rounds of security audit completed (62 findings total: 15 Critical, 15 High, 30 Medium, 5 Low)
@@ -37,11 +39,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Ensure plan mode tools uses correct namespace prefix
 - TOML model ID with dots parsed as nested table (config.toml)
 - deploy.sh: MSYS/Git Bash path resolution (`pwd -W`) so npm finds package.json on Windows; `privacy/` added to the staging whitelist so new pages actually reach the server
+- `skills_package` regression test now derives the expected skill-directory count from the official package's central directory instead of hardcoding 30, so adding a skill no longer breaks the release gate
+- Release audit P0/P1 fixes: artifacts are addressed by `task + path + registered_at` (same-name preview/delete no longer ambiguous); bid authorizations fail closed and are append-only; update URLs require HTTPS + official host allowlist with a fixed release-page fallback; permission send failures stay retryable with paused budget; bid-health control comments are stripped from delivered DOCX; missing-image warnings are surfaced; scoring matches only section headings in the same chapter; office task directories reject symlinks/junctions; GUI test targets and the CI GUI job are restored
+- GUI: device-auth kernel runs without a console window; settings modal scrolls on small windows; `session/new` falls back to the cached token after a login race; RPC error details are surfaced and large attachments warn
+- Release dependency gates: DOMPurify 3.5.1 and source-map-js 1.3.0; root/GUI `cargo deny` advisories triaged and documented; Linux CI fixtures and sandbox test expectations aligned
 
 ### Added
 - GitHub Actions CI/CD workflow (ci.yml)
 - This CHANGELOG.md
 - Bid export now measures real page/word counts via local WPS COM after export, with an optional page-count red line (`max_pages`): the export dialog gained a red-line input, and results show measured pages/words plus an over-limit warning; measurement degrades gracefully (no blocking) when WPS is absent
+- `bid-review` person/certificate detail audit (`bid-review` Step 4.7 + `detail_audit.py`): ID checksum, certificate-number look-alike characters (`0/D/O`, `1/I/l`), title name omissions/insertions, education and social-insurance date conflicts, and cross-person date copy detection; findings are reported in a separate "细节错漏清单" section with page/table/cell, original text, suggested fix, and evidence
+- Critical verification subagents (`assertion-checker`, `material-auditor`) opt in to 429 failover: after rate-limit retries are exhausted, the sampler switches through the model's `fallback_models` chain (parent model as last resort); the chain is preserved across per-turn config reconstruction for the same model (merged from `feat/t5b-429-failover`)
+- GUI bid-health report and authorization flow (`bid_health_report` / `bid_health_authorize`, `BidHealthModal`): scoring-response matrix, rejected-bid items, material authorization and structure issues
+- GUI recharge and project-credit flow plus sandbox services: `services/payment-sandbox`, `website/qidi-pay`, `qidiwork://recharge/return` deep link, usage/project-credit wallet
+- `version_sync` release-version consistency test; `tools/release/validate-update-key.py` and build-release preflight validation (base64 / 32-byte Ed25519 key) with `RUSTC_WRAPPER` cleared
 - tools/release/signpath-sign.py: SignPath Authenticode code signing (submit → poll approval → download signed artifact), stdlib-only HTTP
 - tools/release/test_signpath_sign.py: local mock self-test for the signing tool (7 cases)
 - docs/ops/code-signing.md: signing runbook (application, configuration, ordering rule, troubleshooting)
@@ -54,6 +65,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 178 files contain unsafe code (mostly FFI and platform-specific)
 - 217 TODO/FIXME markers
 - No real test coverage measurement (tarpaulin/llvm-cov not yet run)
+- 0.1.15 is not yet published (current public release remains 0.1.13; test channel remains 0.1.14-test); release signing (manifest with the previous `bU8q` key) and the 0.1.13 → 0.1.15 update smoke test are pending
+- Recharge entry is exposed in 0.1.15, but the `pay.qidiai.ltd` production site/payment provider is not live yet; without `QIDI_PAYMENT_API_URL` / `QIDI_PAYMENT_WEB_URL` the GUI defaults to the local sandbox (see `docs/ops/recharge-sandbox.md` §8)
+- Residual P2 items: Job Object is assigned after spawn; device-auth `verification_uri` accepts `http://` and any host; updater re-hash/launch TOCTOU and manifest signature does not bind version/URL; material's own `有效期` is not modeled; disconnected notice still says unsent messages are retained while the queue is cleared
 
 ## [0.1.220-alpha.4] - 2026-07-22
 

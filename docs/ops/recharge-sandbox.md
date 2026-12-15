@@ -3,6 +3,8 @@
 本文说明桌面端充值入口如何连本地 `services/payment-sandbox` 与独立充值网页
 `website/qidi-pay`，以及从沙箱走到生产前必须补齐的事项。
 
+> **0.1.15 发布状态**：GUI 设置页的「充值 / 查看额度」入口已保留暴露；但 `pay.qidiai.ltd` 生产站点与支付机构尚未上线（域名当前无法解析）。未设置 `QIDI_PAYMENT_API_URL` / `QIDI_PAYMENT_WEB_URL` 时，GUI 默认连本机沙箱，普通用户点击会连接失败。公开发布前须完成 §8；或至少在发布环境注入正式地址。
+
 本文档只描述充值子系统：GUI（Rust 命令、弹窗、深链监听）、
 `services/payment-sandbox`（CORS、同源联调脚本、测试）、`website/qidi-pay`
 （fragment 票据）及其 CI/部署相关内容。仓库其他模块（包括 `lib.rs`、

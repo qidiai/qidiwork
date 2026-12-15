@@ -57,7 +57,7 @@ cargo build --release   # 或 npm run tauri build
 
 - 走 `option_env!("QIDIWORK_UPDATER_PUBKEY")`：**编译期读取**，改公钥必须重新构建。
 - 空白值等价于未配置。
-- 当前发布链尚未配密钥，属**过渡态**：未注入 → 一切下载结果都是 `verified=false`。
+- release 构建缺失或非法公钥会直接失败：`build_release.ps1` 先执行 `tools/release/validate-update-key.py`（base64 / 32 字节 / Ed25519 合法性），`build.rs` 在 release profile 下缺公钥会 panic。开发 / 调试 profile 可不注入；未注入时下载结果 `verified=false`，但不可运行。
 
 ## 4. 降级语义（重要）
 
@@ -70,8 +70,8 @@ cargo build --release   # 或 npm run tauri build
 | 已配置 | — | **缺失/空** | **硬失败** + 删除文件 |
 | 已配置 | — | 无效（改 1 字节 / 换密钥） | **硬失败** + 删除文件 |
 
-铁律：**未验证的安装包不得自动运行**——`verified=false` 时前端只做醒目提示，
-是否运行由用户显式点「运行安装程序」决定；Rust 侧不提供任何自动运行路径。
+铁律：**未验证的安装包不得运行**——`verified=false` 时前端只显示「未验证」提示；
+Rust 侧 `prepare_update_run` 会拒绝启动（要求登记记录存在、`verified=true`、运行前重哈希一致）。
 
 ## 5. 下载实现约束
 
@@ -84,7 +84,7 @@ cargo build --release   # 或 npm run tauri build
 | 写盘 | `Response::chunk()` 循环 → `tokio::fs::File`，不整包进内存；边写边喂 `Sha256` |
 | 摘要比较 | 先解析成 32 字节再**常量时间**比较 |
 | 失败处理 | 下载前删同名旧文件；超限 / 摘要不符 / 验签失败 → 删除已写文件并 `Err` |
-| 运行前置校验 | `canonicalize` 后必须**直接位于**更新目录下且扩展名为 `.exe` |
+| 运行前置校验 | `canonicalize` 后必须**直接位于**更新目录下、扩展名为 `.exe`、登记记录 `verified=true`，且运行前重算 sha256 与记录一致 |
 
 `run_downloaded_update` 刻意做「直接位于其下」（`parent() == 更新目录`）而非 `starts_with`，
 以拒绝 `%TEMP%\qidiwork-update\sub\evil.exe` 这类子目录投放。
@@ -116,10 +116,10 @@ await invoke("run_downloaded_update", { path: res.path });
 
 - 有新版：`📦 发现新版本 <版本>` + 徽标（下载后出现：`已验证` / `未验证`）+ 「下载」。
 - 下载中：按钮禁用并显示「下载中…」。
-- 下载完成：按钮变「运行安装程序」；`未验证` 时横幅下方显示
-  「⚠ 此安装包未通过签名校验，运行前请自行确认来源可信。」并把提示写入消息流。
+- 下载完成：按钮变「运行安装程序」；`未验证` 时按钮禁用（title「未通过签名校验，不能运行」），横幅下方显示
+  「⚠ 此安装包未通过签名校验，不能运行。」并把提示写入消息流。
 - 失败：错误文本内联显示（不弹窗），可再次点「下载」重试。
-- 始终保留「用浏览器下载」后备入口（opener 打开清单里的直链）。
+- 始终保留「用浏览器下载」后备入口；它调用 `open_release_page` 打开固定发布页 `RELEASE_PAGE_URL`，**不打开清单里的原始 URL**，避免绕过应用内校验链。
 
 ## 8. 测试
 
@@ -139,7 +139,7 @@ cargo test --lib updater
 
 | 现象 | 原因 |
 |---|---|
-| 一直「未验证」 | 构建时未注入 `QIDIWORK_UPDATER_PUBKEY`（过渡态，符合预期） |
+| 一直「未验证」 | 开发 / 调试构建未注入 `QIDIWORK_UPDATER_PUBKEY`；release 构建缺公钥会直接失败，不会产生该状态 |
 | 「签名校验失败:清单缺少 sig…」 | 已注入公钥但清单没写 `sig` → 按铁律硬失败 |
 | 「sha256 校验失败」 | 清单摘要与安装包不符（发布流程需重算） |
 | 「安装包超过 512 MiB 上限」 | 体积超限，需拆分或调整 `MAX_UPDATE_BYTES` |
@@ -165,13 +165,16 @@ cargo test --lib updater
 ```bash
 set QIDIWORK_UPDATER_PUBKEY=<PUBLIC_KEY_B64>      # 编译期注入，改钥必须重新构建
 npm run tauri build
-python tools/release/sign-update.py --key G:/qidiwork-secrets/update-signing-key.pem \
-  --file prod/releases/qidiwork-setup-0.1.12.exe --version 0.1.12 --verify
+
+# 0.1.15 特例：构建注入新公钥 Emmi2，清单改用旧私钥 bU8q 签（见下方"当前密钥状态"）
+python tools/release/sign-update.py --key <旧 bU8q 私钥路径> \
+  --file prod/releases/qidiwork-setup-0.1.15.exe --version 0.1.15 --verify
 ```
 
 - 私钥**绝不入库**，固定放仓库外 `G:\qidiwork-secrets\` 并做离线备份。
 - 清单 `version` 必须是纯 `major.minor.patch`（§2 版本解析规则），所以文件名里的重打包后缀
   `-r4` 不能写进 `version`；`sign-update.py` 省略 `--version` 时会自动剥掉 `-rN` 并从文件名推导，
   推导结果打到 stderr，务必人工核对。
-- **换钥 = 一次迁移**：旧客户端内嵌旧公钥，新钥签的新包会被它硬拒。必须先发一次"带新公钥"的版本
-  （该版用旧钥签，或在不注入公钥的过渡态发布），等用户装上来之后，再正式启用新钥。
+- **换钥 = 一次迁移**：旧客户端内嵌旧公钥，新钥签的新包会被它硬拒。必须先发一次"带新公钥"的版本：该版用旧钥签、客户端内嵌新钥；等用户装上来之后，再正式用新钥签后续版本。release 构建不能以"不注入公钥"的过渡态发布（`build.rs` 会直接失败）。
+- **0.1.15 当前密钥状态**：0.1.12–0.1.14-test 客户端内嵌旧公钥 `bU8qO7K5Jwh7kSUSDBOemf4AIOa1ePI1c6oQSWLkCio=`；0.1.15 客户端内嵌新公钥 `Emmi2NzeKgdGLCy93wHoUgQlJEwtztu4y+lK3SPEebU=`（当前 `G:\qidiwork-secrets\update-signing-key.pem` 即新钥）。**0.1.15 的清单必须用旧私钥 `bU8q` 签**，否则 0.1.13 / 0.1.14-test 客户端验签失败；0.1.16 起改用新钥签清单。
+- 旧私钥 `bU8q` 不在当前 `G:\qidiwork-secrets\update-signing-key.pem`（该文件已是新钥）；发版前从本机备份位置取用并核对公钥。发布前需用已装 0.1.13 的实机走一次「检查更新 → 下载 → 已验证 → 运行」烟测（0.1.15 尚未执行）。

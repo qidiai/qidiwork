@@ -36,30 +36,35 @@
 ```bash
 python tools/release/gen-update-key.py
 # PRIVATE_KEY=G:\qidiwork-secrets\update-signing-key.pem
-# PUBLIC_KEY_B64=bU8qO7K5Jwh7kSUSDBOemf4AIOa1ePI1c6oQSWLkCio=
+# PUBLIC_KEY_B64=Emmi2NzeKgdGLCy93wHoUgQlJEwtztu4y+lK3SPEebU=
 ```
 
 `PUBLIC_KEY_B64` 就是注入客户端的公钥（32 字节 raw 的 base64）。
 
-## 2. 发版四步
+> **当前密钥（0.1.15）**：`Emmi2…` 是 0.1.15 构建注入的新公钥（对应 `G:\qidiwork-secrets\update-signing-key.pem`）；`bU8qO7K5Jwh7kSUSDBOemf4AIOa1ePI1c6oQSWLkCio=` 是 0.1.12–0.1.14-test 的旧公钥。**0.1.15 的清单仍须用旧私钥 `bU8q` 签**，否则老客户端验签失败；详见 `docs/ops/updater.md` §11。
+
+## 2. 发版步骤（0.1.15 示例）
 
 ```bash
-# ① 出包（MSI/NSIS 由 tauri 产出，落到 prod/releases/）
-#    注意：先注入公钥再构建，见第 3 节
+# ① 先统一五处版本号并通过一致性门禁
+cargo test --manifest-path gui/src-tauri/Cargo.toml --test version_sync
+
+# ② 出包（MSI/NSIS 由 tauri 产出，复制到 prod/releases/）
+#    注意：先注入公钥再构建，见第 3 节；0.1.15 注入 Emmi2 新公钥
 npm run tauri build
 
-# ② 算摘要 + 签名（输出可直接粘进 latest-*.json 的 gui 段）
+# ③ 算摘要 + 签名（0.1.15 用旧 bU8q 私钥；输出可直接粘进 latest-*.json 的 gui 段）
 python tools/release/sign-update.py \
-  --key G:/qidiwork-secrets/update-signing-key.pem \
-  --file prod/releases/qidiwork-setup-0.1.12.exe \
-  --version 0.1.12 --verify
+  --key <旧 bU8q 私钥路径> \
+  --file prod/releases/qidiwork-setup-0.1.15.exe \
+  --version 0.1.15 --verify
 
-# ③ 把输出 JSON 里的 sha256 / size_bytes / sig 填进 prod/releases/latest-<ver>.json，
+# ④ 把输出 JSON 里的 sha256 / size_bytes / sig 填进 prod/releases/latest-<ver>.json，
 #    并补 url / notes / published_at（file 字段用安装包文件名）
 #    同时更新 *.sha256 文本（见下方一行命令）
 
-# ④ 上传安装包 + 清单到 https://qidiwork.qidiai.ltd/releases/ ，并本地留档
-sha256sum prod/releases/qidiwork-setup-0.1.12.exe | cut -d' ' -f1 > prod/releases/qidiwork-setup-0.1.12.sha256
+# ⑤ 上传安装包 + 清单到 https://qidiwork.qidiai.ltd/releases/ ，并本地留档
+sha256sum prod/releases/qidiwork-setup-0.1.15.exe | cut -d' ' -f1 > prod/releases/qidiwork-setup-0.1.15.sha256
 ```
 
 `--version` 可省略：从文件名推导（`qidiwork-setup-0.1.11-r4.exe` → `0.1.11`，
@@ -92,19 +97,19 @@ python tools/release/sign-update.py --key <pem> --file <exe> \
 
 ```bash
 # Windows cmd
-set QIDIWORK_UPDATER_PUBKEY=bU8qO7K5Jwh7kSUSDBOemf4AIOa1ePI1c6oQSWLkCio=
+set QIDIWORK_UPDATER_PUBKEY=Emmi2NzeKgdGLCy93wHoUgQlJEwtztu4y+lK3SPEebU=
 npm run tauri build
 
 # PowerShell
-$env:QIDIWORK_UPDATER_PUBKEY="bU8qO7K5Jwh7kSUSDBOemf4AIOa1ePI1c6oQSWLkCio="
+$env:QIDIWORK_UPDATER_PUBKEY="Emmi2NzeKgdGLCy93wHoUgQlJEwtztu4y+lK3SPEebU="
 npm run tauri build
 
 # bash / Git Bash
-export QIDIWORK_UPDATER_PUBKEY=bU8qO7K5Jwh7kSUSDBOemf4AIOa1ePI1c6oQSWLkCio=
+export QIDIWORK_UPDATER_PUBKEY=Emmi2NzeKgdGLCy93wHoUgQlJEwtztu4y+lK3SPEebU=
 npm run tauri build
 ```
 
-- 未注入（或注入空白）→ 客户端走**过渡态**：跳过验签，下载结果标记 `verified=false`，只显示「未验证」提示，不硬失败。
+- release 构建缺失或非法公钥会直接失败：`build_release.ps1` 会先跑 `validate-update-key.py`，`build.rs` 在 release profile 下缺公钥也会 panic；未注入只在开发 / 调试构建里出现（结果 `verified=false` 且不可运行）。
 - 已注入 → 清单**必须有 `sig`**，缺失或验签失败一律硬报错（`清单缺少 sig,而本版本已配置更新公钥`）。
 - 注入后先做一次真实发版回归：装旧版客户端 → 点检查更新 → 必须出现「已验证」徽标，才算链路通。
 
@@ -112,7 +117,8 @@ npm run tauri build
 
 | 现象 | 原因 |
 |---|---|
-| 客户端「未验证」 | 构建时没注入 `QIDIWORK_UPDATER_PUBKEY`（过渡态） |
+| 客户端「未验证」 | 开发 / 调试构建没注入 `QIDIWORK_UPDATER_PUBKEY`；release 构建缺公钥会直接构建失败 |
+| release 构建直接失败并提示缺少公钥 | 未设置 `QIDIWORK_UPDATER_PUBKEY` 或不是合法 base64 的 32 字节 Ed25519 公钥 |
 | `SIGN FAIL` 但字节看起来一样 | 签名对象被换成了 hex 字符串 → 必须签 32 字节原始摘要 |
 | `公钥长度不是 32 字节` | 注入的是 PEM 或带换行的 base64；应是 32 字节 raw 的 base64（44 字符，含 `=`） |
 | `签名长度不是 64 字节` | 签成了 hex，或对文件本体签名（大文件签名 64 字节仍对，但是摘要错误） |
@@ -123,10 +129,12 @@ npm run tauri build
 换钥会让**旧客户端无法验证新包**（旧客户端内嵌旧公钥，新包用新钥签 → 硬失败）。所以：
 
 1. 永远**先发一次"带新公钥"的版本**：旧公钥照旧签这一版（老用户能装上），只把公钥换成新的；
-   若旧私钥已丢到无法签这一版，则这一版只能不注入公钥（过渡态、`verified=false`）或用旧私钥签。
+   若旧私钥已丢到无法签这一版，则该版无法让老客户端自动更新（release 又不能以"不注入公钥"的过渡态发布）。
 2. 该版本上线并被大多数用户安装后，再正式改用新私钥签名后续版本。
 3. 期间清单里可以同时写旧包（旧钥签）与新包（新钥签），由版本号决定客户端下哪个。
 4. 记录换钥日期与两把公钥的 base64，落到发版记录里，避免下次再猜。
+
+**0.1.15 的现状**：0.1.15 客户端注入新钥 `Emmi2…`；0.1.15 清单用旧钥 `bU8q…` 签；旧私钥需从本机备份位置取用；0.1.16 起改用新钥签清单。详见 `docs/ops/updater.md` §11。
 
 ## 6. 自测（不碰 prod 文件）
 

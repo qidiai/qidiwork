@@ -4,6 +4,8 @@
 
 QIDI Code 是一个基于 Rust 构建的终端 AI 编码工具，支持多模型 Provider（OpenAI、Anthropic、xAI Grok 等），提供代码生成、重构、审查、调试、自动化工作流等能力。
 
+本仓库同时包含 **QidiWork Workbench** 桌面工作台（Tauri v2 + Vue 3，位于 `gui/`）及其内置内核 QIDI Code。
+
 ## ✨ 核心特性
 
 - **多 Provider 支持**：OpenAI（GPT-4o/o1）、Anthropic（Claude 3.5 Sonnet）、xAI（Grok），可插拔切换
@@ -24,9 +26,9 @@ QIDI Code 是一个基于 Rust 构建的终端 AI 编码工具，支持多模型
 **系统要求：Windows 10 及以上（64 位）**；Windows 7/8 不支持（原因与报错对照见 [安装指引](docs/安装指引-SmartScreen.md)）。
 
 1. 打开下载中心：<https://qidiwork.qidiai.ltd/>
-2. 下载 `qidiwork-setup-0.1.0.exe`（约 34 MB，AI 内核已随包内置，安装即用）
-3. 安装包暂未做 Authenticode 代码签名（方案选定中，见 [安装指引](docs/安装指引-SmartScreen.md)），若遇到 Windows SmartScreen 蓝色提示，点「更多信息」→「仍要运行」即可；每个安装包提供 SHA-256 校验值，可在官网下载页比对
-4. 安装完成后程序自动启动，在设置面板填入模型 API Key 即可开始对话
+2. 在下载页点击下载，得到当前版本（文件名形如 `qidiwork-setup-<版本>.exe`，约 37–40 MB，AI 内核已随包内置，安装即用）
+3. 安装包暂未做 Authenticode 代码签名（SignPath Foundation 申请未通过，新方案选定中，见 [安装指引](docs/安装指引-SmartScreen.md)），若遇到 Windows SmartScreen 蓝色提示，点「更多信息」→「仍要运行」即可；下载页与 `latest.json` 均提供 SHA-256 校验值
+4. 安装完成后程序自动启动，首次启动会引导登录 QIDI 账号并选择模型；也可跳过登录，在设置面板填入模型 API Key（支持多家模型服务商）后开始对话
 
 版本清单（含 SHA-256 校验值）：<https://qidiwork.qidiai.ltd/releases/latest.json>
 
@@ -42,6 +44,7 @@ set PROTOC=<path-to-protoc.exe>
 cargo build --release
 # 内核二进制位于 target/release/qidiwork.exe (Windows) 或 target/release/qidiwork (Unix)
 # 桌面工作台：gui/ 目录下 npm install && npx tauri build
+# 发布构建需注入 QIDIWORK_UPDATER_PUBKEY（release 缺公钥会直接失败）；Windows 一键发布用 .\build_release.ps1
 ```
 
 ### 环境要求

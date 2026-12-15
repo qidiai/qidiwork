@@ -4,6 +4,8 @@
 **来源**：`docs/审计-TigerAgent吸收方案-双席复核-2026-11-17.md` Top-3 的第 1、2 项。
 **并行纪律**：两片文件零交集（见 §0）。
 
+> **状态更新（2026-12-15）**：本文是 2026-11-17 的施工规格快照。release 构建现已改为公钥 fail-closed（`build_release.ps1` 预检 + `build.rs` panic），文中「未配密钥/过渡态」仅描述当时状态；当前实现与发版步骤以 `docs/ops/updater.md` 与 `tools/release/README.md` 为准。
+
 ---
 
 ## 0. 文件所有权

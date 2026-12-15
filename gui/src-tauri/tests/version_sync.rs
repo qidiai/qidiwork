@@ -13,7 +13,7 @@
 use std::path::{Path, PathBuf};
 
 /// 发布基线版本。升级版本时**只改这里**，其余五处必须同步。
-const EXPECTED_VERSION: &str = "0.1.14";
+const EXPECTED_VERSION: &str = "0.1.15";
 
 fn manifest_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -21,8 +21,11 @@ fn manifest_dir() -> PathBuf {
 
 fn read(relative: &str) -> String {
     let path = manifest_dir().join(relative);
+    // Windows 检出可能把 lockfile 写成 CRLF；版本同步检查只关心文本值，
+    // 统一成 LF 再匹配，避免同一份 lockfile 在不同行尾下得出相反结论。
     std::fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("读取 {} 失败: {error}", path.display()))
+        .replace("\r\n", "\n")
 }
 
 /// 取 TOML 里第一个 `version = "x.y.z"`（crate 清单中 `[package]` 段在最前）。

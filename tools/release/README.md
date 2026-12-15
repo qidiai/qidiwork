@@ -64,8 +64,10 @@ python tools/release/sign-update.py \
 #    同时更新 *.sha256 文本（见下方一行命令）
 
 # ⑤ 上传安装包 + 清单到 https://qidiwork.qidiai.ltd/releases/ ，并本地留档
-sha256sum prod/releases/qidiwork-setup-0.1.16.exe | cut -d' ' -f1 > prod/releases/qidiwork-setup-0.1.16.sha256
+sha256sum -b prod/releases/qidiwork-setup-0.1.16.exe > prod/releases/qidiwork-setup-0.1.16.exe.sha256
 ```
+
+> `.sha256` 文件保留 `哈希 *prod/releases/<file>` 路径格式（与 0.1.15/0.1.16 一致）；在仓库根目录可用 `sha256sum -c prod/releases/qidiwork-setup-0.1.16.exe.sha256` 校验。服务器上如只保留安装包，请直接跑 `sha256sum qidiwork-setup-0.1.16.exe` 与清单比对，或把 `.sha256` 的路径改为文件名。
 
 `--version` 可省略：从文件名推导（`qidiwork-setup-0.1.11-r4.exe` → `0.1.11`，
 重打包后缀 `-rN` 会被剥掉；`-alpha.6` 之类语义化预发布标签保留）。推导结果会打到 stderr，**务必核对**。

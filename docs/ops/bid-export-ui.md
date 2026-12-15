@@ -66,4 +66,6 @@ pub async fn bid_export_md(
   `bid.authorizations.json` 并自动重新体检。
 - 报告写到项目目录 `标书体检报告.md`，可点「打开报告」用系统默认程序打开。
 - 后端命令：`bid_health_report` / `bid_health_authorize`（`commands.rs`，注册于 `lib.rs`）；
-  `capabilities/default.json` 新增 `opener:allow-open-path` 以打开报告文件。
+  0.1.16 起 `capabilities/default.json` 不授予前端 `opener:allow-open-path`，
+  「打开报告」改走后端窄命令 `open_bid_report`（仅允许项目目录下的
+  `标书体检报告.md`，规范化路径精确匹配，拒绝符号链接/重解析点与项目外路径）。

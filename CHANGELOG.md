@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 2026-12-15 发布体检低风险 P2 收口：① `.github/workflows/ci.yml` 的 `gui` job 新增 `qidiwork-cli` 测试门禁（`cargo test --manifest-path gui/src-tauri/Cargo.toml -p qidiwork-cli --no-fail-fast -j 2`，`RUST_TEST_THREADS=2` 与 `CARGO_PROFILE_DEV_DEBUGINFO=0` 与 GUI Rust tests 对齐），根因是 GUI 全量测试不覆盖 `gui/src-tauri/cli` 子 crate，cli 回归此前无 CI 拦截；② 断连系统提示改为“当前任务已中断，排队未发送的消息已清空，输入框草稿仍保留”，与 `disconnected` 实际清空队列的行为一致，消除旧文案“未发送内容会保留”的误导；③ 设备码登录 `verification_uri` 收紧为仅接受 https 或回环 http（localhost/127.0.0.1/[::1]），且 host 必须与 `QIDI_OAUTH2_ISSUER` 同可注册域（`api.qidiai.ltd` 与 `accounts.qidiai.ltd` 同域；issuer 为 IP/localhost 时精确匹配），非法行记 warning 并忽略、不中断登录。验证：`cargo test --manifest-path gui/src-tauri/Cargo.toml auth --no-fail-fast -j 2`、`cargo test --manifest-path gui/src-tauri/Cargo.toml -p qidiwork-cli -j 2`、`cd gui && npm run build`、`node gui/tests/check-acp-lifecycle.mjs`。
 
 ### Known Issues
-- 0.1.16 发布信息见线上 `latest.json`；0.1.15 起自动更新使用新钥 `Emmi2`，0.1.13 / 0.1.14-test 仍需手动安装 0.1.15 或更新版本。
+- 0.1.16 已于 2026-12-15 发布（安装包 SHA-256 `7ca6e369c7df77c2f81dad064ef134ceb9dae715b02a7fce501eb744e6081dd8`，40,103,487 字节）；0.1.15 起自动更新使用新钥 `Emmi2`，0.1.13 / 0.1.14-test 仍需手动安装 0.1.15 或更新版本。
 - 充值入口在 0.1.16 隐藏；`pay.qidiai.ltd` 未部署、真实支付前端与商户凭据未就绪，恢复入口前需完成 `docs/ops/recharge-sandbox.md` §8 与 `qidiwork-docs/交接/2026-12-15-充值生产化评估.md`。
 - 残余 P2：Job Object 在 spawn 后绑定；更新器重哈希/启动 TOCTOU 与清单签名不绑定 version/url；资料自身 `有效期` 未建模（待产品裁决）。
 - 12-07 体检复审计已关单 P0-1/2/3/4/6/7、P1-1/2/3/5、P2-1/2/3/4/6/10/11/13；P0-5/P1-4 在本版收尾，P2-5/P2-9 已修；详见 `qidiwork-docs/审计评审/2026-12-15-12-07体检复审计.md`。

@@ -41,7 +41,7 @@ python tools/release/gen-update-key.py
 
 `PUBLIC_KEY_B64` 就是注入客户端的公钥（32 字节 raw 的 base64）。
 
-> **当前密钥（0.1.15）**：`Emmi2…` 是 0.1.15 构建注入的新公钥（对应 `G:\qidiwork-secrets\update-signing-key.pem`）；`bU8qO7K5Jwh7kSUSDBOemf4AIOa1ePI1c6oQSWLkCio=` 是 0.1.12–0.1.14-test 的旧公钥。**0.1.15 的清单仍须用旧私钥 `bU8q` 签**，否则老客户端验签失败；详见 `docs/ops/updater.md` §11。
+> **当前密钥（0.1.15）**：`Emmi2…` 是 0.1.15 构建与清单签名使用的新钥（对应 `G:\qidiwork-secrets\update-signing-key.pem`）；`bU8qO7K5Jwh7kSUSDBOemf4AIOa1ePI1c6oQSWLkCio=` 是 0.1.12–0.1.14-test 的旧公钥，旧私钥已于 2026-12-10 被覆盖且未找回。0.1.15 清单已用新钥签并发布；0.1.13 / 0.1.14-test 用户无法自动更新，需手动下载 0.1.15。
 
 ## 2. 发版步骤（0.1.15 示例）
 
@@ -53,9 +53,9 @@ cargo test --manifest-path gui/src-tauri/Cargo.toml --test version_sync
 #    注意：先注入公钥再构建，见第 3 节；0.1.15 注入 Emmi2 新公钥
 npm run tauri build
 
-# ③ 算摘要 + 签名（0.1.15 用旧 bU8q 私钥；输出可直接粘进 latest-*.json 的 gui 段）
+# ③ 算摘要 + 签名（0.1.15 用当前新钥 Emmi2；输出可直接粘进 latest-*.json 的 gui 段）
 python tools/release/sign-update.py \
-  --key <旧 bU8q 私钥路径> \
+  --key G:/qidiwork-secrets/update-signing-key.pem \
   --file prod/releases/qidiwork-setup-0.1.15.exe \
   --version 0.1.15 --verify
 
@@ -134,7 +134,7 @@ npm run tauri build
 3. 期间清单里可以同时写旧包（旧钥签）与新包（新钥签），由版本号决定客户端下哪个。
 4. 记录换钥日期与两把公钥的 base64，落到发版记录里，避免下次再猜。
 
-**0.1.15 的现状**：0.1.15 客户端注入新钥 `Emmi2…`；0.1.15 清单用旧钥 `bU8q…` 签；旧私钥需从本机备份位置取用；0.1.16 起改用新钥签清单。详见 `docs/ops/updater.md` §11。
+**0.1.15 的现状**：0.1.15 客户端注入新钥 `Emmi2…`，清单也用该新钥签并已发布；旧 `bU8q` 私钥未找回，0.1.13 / 0.1.14-test 的自动更新会验签失败，需手动下载 0.1.15。后续换钥务必先离线备份旧钥，再按本节流程迁移。详见 `docs/ops/updater.md` §11。
 
 ## 6. 自测（不碰 prod 文件）
 

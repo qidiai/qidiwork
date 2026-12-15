@@ -166,8 +166,8 @@ cargo test --lib updater
 set QIDIWORK_UPDATER_PUBKEY=<PUBLIC_KEY_B64>      # 编译期注入，改钥必须重新构建
 npm run tauri build
 
-# 0.1.15 特例：构建注入新公钥 Emmi2，清单改用旧私钥 bU8q 签（见下方"当前密钥状态"）
-python tools/release/sign-update.py --key <旧 bU8q 私钥路径> \
+# 0.1.15 起：构建注入并签清单均使用当前新钥（旧 bU8q 私钥已丢失，见下方"当前密钥状态"）
+python tools/release/sign-update.py --key G:/qidiwork-secrets/update-signing-key.pem \
   --file prod/releases/qidiwork-setup-0.1.15.exe --version 0.1.15 --verify
 ```
 
@@ -176,5 +176,5 @@ python tools/release/sign-update.py --key <旧 bU8q 私钥路径> \
   `-r4` 不能写进 `version`；`sign-update.py` 省略 `--version` 时会自动剥掉 `-rN` 并从文件名推导，
   推导结果打到 stderr，务必人工核对。
 - **换钥 = 一次迁移**：旧客户端内嵌旧公钥，新钥签的新包会被它硬拒。必须先发一次"带新公钥"的版本：该版用旧钥签、客户端内嵌新钥；等用户装上来之后，再正式用新钥签后续版本。release 构建不能以"不注入公钥"的过渡态发布（`build.rs` 会直接失败）。
-- **0.1.15 当前密钥状态**：0.1.12–0.1.14-test 客户端内嵌旧公钥 `bU8qO7K5Jwh7kSUSDBOemf4AIOa1ePI1c6oQSWLkCio=`；0.1.15 客户端内嵌新公钥 `Emmi2NzeKgdGLCy93wHoUgQlJEwtztu4y+lK3SPEebU=`（当前 `G:\qidiwork-secrets\update-signing-key.pem` 即新钥）。**0.1.15 的清单必须用旧私钥 `bU8q` 签**，否则 0.1.13 / 0.1.14-test 客户端验签失败；0.1.16 起改用新钥签清单。
-- 旧私钥 `bU8q` 不在当前 `G:\qidiwork-secrets\update-signing-key.pem`（该文件已是新钥）；发版前从本机备份位置取用并核对公钥。发布前需用已装 0.1.13 的实机走一次「检查更新 → 下载 → 已验证 → 运行」烟测（0.1.15 尚未执行）。
+- **0.1.15 当前密钥状态**：0.1.12–0.1.14-test 客户端内嵌旧公钥 `bU8qO7K5Jwh7kSUSDBOemf4AIOa1ePI1c6oQSWLkCio=`；0.1.15 客户端内嵌新公钥 `Emmi2NzeKgdGLCy93wHoUgQlJEwtztu4y+lK3SPEebU=`（当前 `G:\qidiwork-secrets\update-signing-key.pem` 即新钥）。**0.1.15 的清单已用当前新钥 `Emmi2` 签名并发布（2026-12-15）**；0.1.16 起继续用新钥签清单。
+- 旧私钥 `bU8q` 已在 2026-12-10 生成新钥时被覆盖，本机未找到备份；因此 0.1.13 / 0.1.14-test 用户自动更新会验签失败，需从下载页手动下载 0.1.15 覆盖安装（0.1.15 起自动更新恢复）。这是未按「旧钥签过渡版」理想迁移的现状；**后续换钥务必先离线备份旧私钥**。

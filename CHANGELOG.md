@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - GUI close button minimizes to tray instead of exiting; in-flight agent tasks keep running (tray menu: show window / quit)
 - Release chain can optionally sign the installer via SignPath (tooling complete, 7/7 self-tests; SignPath Foundation application was rejected on visibility grounds 2026-11-22, route pending — see docs/ops/code-signing.md); download center and README now state the honest "signing in progress" status
 - Release version unified at `0.1.15` across `gui/src-tauri/Cargo.toml`, `gui/src-tauri/cli/Cargo.toml`, `gui/package.json`, `gui/package-lock.json` and `gui/src-tauri/Cargo.lock`; `version_sync` guards the five-way match and normalizes Windows CRLF checkouts
-- Update-signing key rotation: 0.1.15 binaries embed the new key while the 0.1.15 manifest must be signed with the previous key so existing 0.1.13 / 0.1.14-test clients can verify it (see `docs/ops/updater.md` §11)
+- Update-signing key rotated to the new `Emmi2…` key: 0.1.15 embeds it and its manifest is signed with it. Existing 0.1.13 / 0.1.14-test clients embed the previous `bU8q…` key and will reject auto-update verification; they must install 0.1.15 manually. 0.1.15+ clients auto-update with the new key (see `docs/ops/updater.md` §11)
 
 ### Security
 - Four rounds of security audit completed (62 findings total: 15 Critical, 15 High, 30 Medium, 5 Low)
@@ -65,7 +65,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 178 files contain unsafe code (mostly FFI and platform-specific)
 - 217 TODO/FIXME markers
 - No real test coverage measurement (tarpaulin/llvm-cov not yet run)
-- 0.1.15 is not yet published (current public release remains 0.1.13; test channel remains 0.1.14-test); release signing (manifest with the previous `bU8q` key) and the 0.1.13 → 0.1.15 update smoke test are pending
+- 0.1.15 was published on 2026-12-15 (installer SHA-256 `a4f022c5c2cb4d2c5017bd180270e9a86cfc10ccbb1548982ef331cb3842fbb6`); the previous `bU8q` private key was overwritten on 2026-12-10 and not recovered, so 0.1.13 / 0.1.14-test installations cannot auto-update and must install 0.1.15 manually; 0.1.15+ auto-update uses the new key
 - Recharge entry is exposed in 0.1.15, but the `pay.qidiai.ltd` production site/payment provider is not live yet; without `QIDI_PAYMENT_API_URL` / `QIDI_PAYMENT_WEB_URL` the GUI defaults to the local sandbox (see `docs/ops/recharge-sandbox.md` §8)
 - Residual P2 items: Job Object is assigned after spawn; device-auth `verification_uri` accepts `http://` and any host; updater re-hash/launch TOCTOU and manifest signature does not bind version/URL; material's own `有效期` is not modeled; disconnected notice still says unsent messages are retained while the queue is cleared
 

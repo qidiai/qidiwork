@@ -1673,6 +1673,62 @@ pub async fn open_release_page(app: AppHandle) -> Result<(), String> {
         .map_err(|e| format!("打开发布页失败: {e}"))
 }
 
+/// 校验外部链接 scheme：仅允许 http/https/mailto（与前端 Markdown 链接白名单一致）。
+///
+/// 0.1.16 起前端不再持有 plugin-opener 的 open-url/open-path 能力（P0-5 收窄），
+/// 所有外部打开统一走本命令；拒绝 `file:`、自定义协议、无 scheme 的裸路径。
+pub fn validate_external_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("链接为空".to_string());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("链接格式无效: {e}"))?;
+    match parsed.scheme() {
+        "http" | "https" | "mailto" => Ok(trimmed.to_string()),
+        other => Err(format!("不支持的链接协议: {other}")),
+    }
+}
+
+/// 打开外部链接（仅 http/https/mailto）。
+#[tauri::command]
+pub async fn open_external_url(url: String) -> Result<(), String> {
+    let url = validate_external_url(&url)?;
+    tauri_plugin_opener::open_url(&url, None::<&str>).map_err(|e| format!("打开链接失败: {e}"))
+}
+
+/// 校验并返回可打开的体检报告路径：必须是 `project_dir/标书体检报告.md` 的
+/// 规范化结果，且为常规文件；拒绝项目目录之外或经链接指向别处的路径。
+pub fn resolve_bid_report_path(project_dir: &str, report_path: &str) -> Result<PathBuf, String> {
+    let dir = project_dir.trim();
+    let report = report_path.trim();
+    if dir.is_empty() {
+        return Err("项目目录为空".to_string());
+    }
+    if report.is_empty() {
+        return Err("报告路径为空".to_string());
+    }
+    let dir_path = std::fs::canonicalize(dir).map_err(|e| format!("项目目录无效: {e}"))?;
+    let expected = std::fs::canonicalize(dir_path.join(office::bid::audit::DEFAULT_REPORT_FILE))
+        .map_err(|e| format!("报告文件无效: {e}"))?;
+    let actual =
+        std::fs::canonicalize(report).map_err(|e| format!("报告文件无效: {e}"))?;
+    if actual != expected {
+        return Err("只允许打开项目目录下的标书体检报告".to_string());
+    }
+    if !actual.is_file() {
+        return Err("报告文件不存在或不是文件".to_string());
+    }
+    Ok(actual)
+}
+
+/// 打开标书体检报告（仅允许项目目录下的默认报告文件）。
+#[tauri::command]
+pub async fn open_bid_report(project_dir: String, report_path: String) -> Result<(), String> {
+    let path = resolve_bid_report_path(&project_dir, &report_path)?;
+    let path = path.to_string_lossy().to_string();
+    tauri_plugin_opener::open_path(path, None::<&str>).map_err(|e| format!("打开报告失败: {e}"))
+}
+
 /// 运行已下载的安装程序(fail-closed 链)。
 ///
 /// 仅允许 `%TEMP%\qidiwork-update\` 下直接存放的 `.exe`,且必须命中
@@ -1684,4 +1740,67 @@ pub async fn run_downloaded_update(
     registry: State<'_, crate::updater::UpdateRegistry>,
 ) -> Result<(), String> {
     crate::updater::run_downloaded_update(&path, &registry).await
+}
+
+#[cfg(test)]
+mod opener_narrow_tests {
+    use super::*;
+
+    #[test]
+    fn external_url_allows_only_http_https_mailto() {
+        for ok in [
+            "https://example.com/a?b=1",
+            "http://example.com",
+            "mailto:user@example.com",
+        ] {
+            assert!(validate_external_url(ok).is_ok(), "应允许: {ok}");
+        }
+        for bad in [
+            "file:///C:/Windows/win.ini",
+            "javascript:alert(1)",
+            "qidiwork://recharge/return?order_id=x",
+            "ftp://example.com/a",
+            r"C:\Windows\win.ini",
+            "",
+        ] {
+            assert!(validate_external_url(bad).is_err(), "应拒绝: {bad}");
+        }
+    }
+
+    #[test]
+    fn bid_report_path_must_be_project_report_file() {
+        let dir =
+            std::env::temp_dir().join(format!("qidiwork-open-report-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let report = dir.join(office::bid::audit::DEFAULT_REPORT_FILE);
+        std::fs::write(&report, "# report").unwrap();
+        let resolved =
+            resolve_bid_report_path(&dir.to_string_lossy(), &report.to_string_lossy()).unwrap();
+        assert_eq!(resolved, std::fs::canonicalize(&report).unwrap());
+
+        let other = dir.join("other.md");
+        std::fs::write(&other, "x").unwrap();
+        assert!(
+            resolve_bid_report_path(&dir.to_string_lossy(), &other.to_string_lossy()).is_err(),
+            "项目目录内非默认报告文件应拒绝"
+        );
+
+        let outside =
+            std::env::temp_dir().join(format!("qidiwork-open-outside-{}.md", std::process::id()));
+        std::fs::write(&outside, "x").unwrap();
+        assert!(
+            resolve_bid_report_path(&dir.to_string_lossy(), &outside.to_string_lossy()).is_err(),
+            "项目目录外文件应拒绝"
+        );
+
+        let _ = std::fs::remove_file(&report);
+        assert!(
+            resolve_bid_report_path(&dir.to_string_lossy(), &report.to_string_lossy()).is_err(),
+            "报告缺失时应拒绝"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&outside);
+    }
 }

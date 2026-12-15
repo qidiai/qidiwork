@@ -11,6 +11,13 @@ import { invoke } from "@tauri-apps/api/core";
 import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
 import { parseRechargeReturn } from "../services/rechargeLink";
 
+/**
+ * 充值入口开关（0.1.16）：生产支付尚未上线，设置页入口先隐藏。
+ * 支付后端、正式地址与真实验收完成后再改回 true；深链回跳逻辑保留，
+ * 不影响后续恢复入口。
+ */
+export const RECHARGE_ENTRY_ENABLED = false;
+
 /** 后端钱包快照(字段与 Rust `WalletInfo` 一致)。 */
 export interface RechargeWallet {
   user_id: string;

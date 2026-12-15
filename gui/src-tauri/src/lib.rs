@@ -99,6 +99,7 @@ pub fn run() -> i32 {
             transcript::session_summary,
             auth::auth_status,
             auth::auth_login,
+            auth::open_login_uri,
             auth::auth_logout,
             recharge::recharge_wallet,
             recharge::recharge_refresh,
@@ -111,6 +112,8 @@ pub fn run() -> i32 {
             commands::download_gui_update,
             commands::run_downloaded_update,
             commands::open_release_page,
+            commands::open_external_url,
+            commands::open_bid_report,
             diag::export_diag
         ])
         .setup(|app| {

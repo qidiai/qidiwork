@@ -8,6 +8,7 @@
 // agent_stop(下次启动以新配置重启内核);随后 completeOnboarding 双写标记,
 // 再 emit("done") 由 App.vue 打开内核门控(initAgent + autoConnect)。
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { invoke } from "@tauri-apps/api/core";
 import { useAuth } from "../composables/useAuth";
 import { readSettings, setDefaultModel, stopKernel } from "../composables/useSettings";
 import {
@@ -62,8 +63,7 @@ function startPolling(): void {
 async function openLoginUri(): Promise<void> {
   if (!loginUri.value) return;
   try {
-    const { openUrl } = await import("@tauri-apps/plugin-opener");
-    await openUrl(loginUri.value);
+    await invoke("open_login_uri", { uri: loginUri.value });
   } catch {
     /* opener 不可用时用户可手动复制 URL */
   }

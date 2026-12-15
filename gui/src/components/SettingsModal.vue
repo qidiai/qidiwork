@@ -15,7 +15,7 @@ import {
 } from "../composables/useSettings";
 import { pushSystem, useAgentState } from "../composables/useAgent";
 import { useAuth } from "../composables/useAuth";
-import { openRecharge } from "../composables/useRecharge";
+import { openRecharge, RECHARGE_ENTRY_ENABLED } from "../composables/useRecharge";
 
 const emit = defineEmits<{ close: [] }>();
 
@@ -213,10 +213,9 @@ function fmt(n: number | null | undefined): string {
 async function openLoginUri(): Promise<void> {
   if (!loginUri.value) return;
   try {
-    const { openUrl } = await import("@tauri-apps/plugin-opener");
-    await openUrl(loginUri.value);
+    await invoke("open_login_uri", { uri: loginUri.value });
   } catch {
-    /* opener 不可用时用户可手动复制 URL */
+    /* 打开失败时用户可手动复制/点击下方 URL */
   }
 }
 
@@ -481,8 +480,9 @@ onMounted(() => {
             </div>
           </template>
 
-          <!-- 充值入口:弹窗由 App.vue 统一渲染,这里只打开并关闭设置 -->
-          <div class="create-actions">
+          <!-- 充值入口:弹窗由 App.vue 统一渲染,这里只打开并关闭设置。
+               0.1.16 起生产支付未就绪，入口由 RECHARGE_ENTRY_ENABLED 隐藏。 -->
+          <div v-if="RECHARGE_ENTRY_ENABLED" class="create-actions">
             <button class="btn ghost" @click="emit('close'); openRecharge()">
               💳 充值 / 查看额度
             </button>

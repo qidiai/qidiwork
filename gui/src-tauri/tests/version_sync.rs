@@ -13,7 +13,7 @@
 use std::path::{Path, PathBuf};
 
 /// 发布基线版本。升级版本时**只改这里**，其余五处必须同步。
-const EXPECTED_VERSION: &str = "0.1.15";
+const EXPECTED_VERSION: &str = "0.1.16";
 
 fn manifest_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

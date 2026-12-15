@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.16] - 2026-12-15
+
+### Changed
+- 设置页「充值 / 查看额度」入口默认隐藏（`gui/src/composables/useRecharge.ts` 的 `RECHARGE_ENTRY_ENABLED = false`）：`pay.qidiai.ltd` 生产支付站点/真实商户未上线，0.1.15 已装用户点击必然连本机沙箱失败；待真实支付与正式地址验收后再打开开关。充值弹窗、深链回跳与沙箱服务代码保留，不影响后续恢复入口。
+- 前端打开外部链接、登录验证地址与体检报告不再直接调用 `@tauri-apps/plugin-opener`：新增后端窄命令 `open_external_url`（仅 http/https/mailto）、`open_login_uri`（同 issuer 同域 https 或回环 http，复用 P2-9 白名单）、`open_bid_report`（仅项目目录下的 `标书体检报告.md`），`capabilities/default.json` 移除 `opener:allow-open-url` / `opener:allow-open-path`（P0-5 收尾）。
+- `gui/src-tauri/build.rs` 在任何构建中严格校验 `QIDIWORK_UPDATER_PUBKEY`（标准 base64、32 字节、合法 Ed25519 公钥，拒绝身份点），不再只判非空，防止绕过 `build_release.ps1` 直接 `npm run tauri build` 把坏公钥带进产物；`docs/ops/updater.md` 的清单 `url` 字段改为必须 `https://`（P1-4）。
+
+### Fixed
+- 2026-12-15 发布体检低风险 P2 收口：① `.github/workflows/ci.yml` 的 `gui` job 新增 `qidiwork-cli` 测试门禁（`cargo test --manifest-path gui/src-tauri/Cargo.toml -p qidiwork-cli --no-fail-fast -j 2`，`RUST_TEST_THREADS=2` 与 `CARGO_PROFILE_DEV_DEBUGINFO=0` 与 GUI Rust tests 对齐），根因是 GUI 全量测试不覆盖 `gui/src-tauri/cli` 子 crate，cli 回归此前无 CI 拦截；② 断连系统提示改为“当前任务已中断，排队未发送的消息已清空，输入框草稿仍保留”，与 `disconnected` 实际清空队列的行为一致，消除旧文案“未发送内容会保留”的误导；③ 设备码登录 `verification_uri` 收紧为仅接受 https 或回环 http（localhost/127.0.0.1/[::1]），且 host 必须与 `QIDI_OAUTH2_ISSUER` 同可注册域（`api.qidiai.ltd` 与 `accounts.qidiai.ltd` 同域；issuer 为 IP/localhost 时精确匹配），非法行记 warning 并忽略、不中断登录。验证：`cargo test --manifest-path gui/src-tauri/Cargo.toml auth --no-fail-fast -j 2`、`cargo test --manifest-path gui/src-tauri/Cargo.toml -p qidiwork-cli -j 2`、`cd gui && npm run build`、`node gui/tests/check-acp-lifecycle.mjs`。
+
+### Known Issues
+- 0.1.16 发布信息见线上 `latest.json`；0.1.15 起自动更新使用新钥 `Emmi2`，0.1.13 / 0.1.14-test 仍需手动安装 0.1.15 或更新版本。
+- 充值入口在 0.1.16 隐藏；`pay.qidiai.ltd` 未部署、真实支付前端与商户凭据未就绪，恢复入口前需完成 `docs/ops/recharge-sandbox.md` §8 与 `qidiwork-docs/交接/2026-12-15-充值生产化评估.md`。
+- 残余 P2：Job Object 在 spawn 后绑定；更新器重哈希/启动 TOCTOU 与清单签名不绑定 version/url；资料自身 `有效期` 未建模（待产品裁决）。
+- 12-07 体检复审计已关单 P0-1/2/3/4/6/7、P1-1/2/3/5、P2-1/2/3/4/6/10/11/13；P0-5/P1-4 在本版收尾，P2-5/P2-9 已修；详见 `qidiwork-docs/审计评审/2026-12-15-12-07体检复审计.md`。
+
+## [0.1.15] - 2026-12-15
+
 ### Changed
 - System prompt identity changed from "Grok released by xAI" to "QIDI Code"
 - TUI menu items and status bar localized to bilingual (Chinese + English)
@@ -35,7 +53,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Plan mode tool namespace prefix fix
 
 ### Fixed
-- 2026-12-15 发布体检低风险 P2 收口：① `.github/workflows/ci.yml` 的 `gui` job 新增 `qidiwork-cli` 测试门禁（`cargo test --manifest-path gui/src-tauri/Cargo.toml -p qidiwork-cli --no-fail-fast -j 2`，`RUST_TEST_THREADS=2` 与 `CARGO_PROFILE_DEV_DEBUGINFO=0` 与 GUI Rust tests 对齐），根因是 GUI 全量测试不覆盖 `gui/src-tauri/cli` 子 crate，cli 回归此前无 CI 拦截；② 断连系统提示改为“当前任务已中断，排队未发送的消息已清空，输入框草稿仍保留”，与 `disconnected` 实际清空队列的行为一致，消除旧文案“未发送内容会保留”的误导；③ 设备码登录 `verification_uri` 收紧为仅接受 https 或回环 http（localhost/127.0.0.1/[::1]），且 host 必须与 `QIDI_OAUTH2_ISSUER` 同可注册域（`api.qidiai.ltd` 与 `accounts.qidiai.ltd` 同域；issuer 为 IP/localhost 时精确匹配），非法行记 warning 并忽略、不中断登录。验证：`cargo test --manifest-path gui/src-tauri/Cargo.toml auth --no-fail-fast -j 2`、`cargo test --manifest-path gui/src-tauri/Cargo.toml -p qidiwork-cli -j 2`、`cd gui && npm run build`、`node gui/tests/check-acp-lifecycle.mjs`。
 - Compilation warnings: unreachable pattern, hidden lifetime, unused import, dead code
 - Ensure plan mode tools uses correct namespace prefix
 - TOML model ID with dots parsed as nested table (config.toml)

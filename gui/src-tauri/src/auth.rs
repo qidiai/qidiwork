@@ -503,6 +503,17 @@ pub async fn auth_login(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// 打开设备码登录验证地址：与 stderr 解析同一套白名单（同域 https 或回环 http）。
+///
+/// 0.1.16 起前端不再有 opener 的 open-url 能力（P0-5 收窄），登录地址统一经本命令打开，
+/// 后端二次校验，防止前端状态被篡改后打开任意地址。
+#[tauri::command]
+pub async fn open_login_uri(uri: String) -> Result<(), String> {
+    let issuer = validated_issuer()?;
+    validate_verification_uri(&uri, &issuer).map_err(|e| e.to_string())?;
+    tauri_plugin_opener::open_url(uri, None::<&str>).map_err(|e| format!("打开登录地址失败: {e}"))
+}
+
 async fn run_device_login(app: AppHandle, program: String, home: PathBuf) {
     let _ = app.emit(
         "auth-event",

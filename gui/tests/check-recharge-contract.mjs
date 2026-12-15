@@ -454,8 +454,12 @@ section("插件、权限与打包配置", () => {
     "capability 缺少 deep-link:default",
   );
   assert.ok(
-    capability.permissions.includes("opener:allow-open-url"),
-    "capability 缺少 opener 授权",
+    !capability.permissions.includes("opener:allow-open-url"),
+    "capability 不应再授予前端 opener:allow-open-url（0.1.16 起走 open_external_url 等后端窄命令）",
+  );
+  assert.ok(
+    !capability.permissions.includes("opener:allow-open-path"),
+    "capability 不应再授予前端 opener:allow-open-path（体检报告走 open_bid_report 后端窄命令）",
   );
 });
 

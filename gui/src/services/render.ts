@@ -2,11 +2,11 @@
 // agent 产出按不可信输入处理(方案 v2 §D4),审计定稿(k3 M4):
 // - 显式 ALLOWED_TAGS/ATTR,不依赖默认放行面;
 // - URI 只放行 https?/mailto(封 tel/ftp/javascript 等处理程序唤起);
-// - 链接强制 target=_blank + rel=noopener,点击统一经 opener 插件走
-//   系统浏览器,禁止 webview 内导航。
+// - 链接强制 target=_blank + rel=noopener,点击统一经后端窄命令
+//   `open_external_url`(仅 http/https/mailto)走系统浏览器,禁止 webview 内导航。
 import { marked } from "marked";
 import DOMPurify from "dompurify";
-import { openUrl } from "@tauri-apps/plugin-opener";
+import { invoke } from "@tauri-apps/api/core";
 
 const PURIFY_CONFIG: Parameters<typeof DOMPurify.sanitize>[1] = {
   ALLOWED_TAGS: [
@@ -61,6 +61,6 @@ export function handleLinkClick(e: MouseEvent): void {
   e.stopPropagation();
   const href = anchor.getAttribute("href") ?? "";
   if (/^(?:https?|mailto):/i.test(href)) {
-    void openUrl(href);
+    void invoke("open_external_url", { url: href });
   }
 }

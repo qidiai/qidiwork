@@ -3,7 +3,6 @@
 // 后端入口 `bid_health_report` / `bid_health_authorize`；报告落项目目录。
 import { computed, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import { openPath } from "@tauri-apps/plugin-opener";
 import { pushSystem } from "../composables/useAgent";
 
 const emit = defineEmits<{ close: [] }>();
@@ -159,7 +158,10 @@ async function runReport(notify = true): Promise<void> {
 async function openReport(): Promise<void> {
   if (!result.value) return;
   try {
-    await openPath(result.value.report_path);
+    await invoke("open_bid_report", {
+      projectDir: projectDir.value.trim(),
+      reportPath: result.value.report_path,
+    });
   } catch (e) {
     error.value = `打开报告失败：${String(e)}`;
   }

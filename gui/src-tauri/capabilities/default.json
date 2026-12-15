@@ -1,12 +1,10 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "主窗口能力集。授权纪律:新增插件/命令时逐条追加,禁止批量放开(方案 v2 D4 安全基线)。",
+  "description": "主窗口能力集。授权纪律:新增插件/命令时逐条追加,禁止批量放开(方案 v2 D4 安全基线)。0.1.16 起不再授予前端 opener 的 open-url/open-path;外部链接、登录地址与体检报告统一走后端窄命令(open_external_url/open_login_uri/open_bid_report)。",
   "windows": ["main"],
   "permissions": [
     "core:event:default",
-    "opener:allow-open-url",
-    "opener:allow-open-path",
     "core:app:default",
     "core:window:default",
     "notification:default",

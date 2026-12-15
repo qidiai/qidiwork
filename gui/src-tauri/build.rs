@@ -21,9 +21,13 @@ fn main() {
         );
     }
 
-    // 配置了公钥才显式注入 option_env!(QIDIWORK_UPDATER_PUBKEY);未配置则不传,
-    // 让 option_env! 返回 None(下载仍可进行,运行阶段一律拒绝)。
+    // 公钥一旦提供就必须合法:严格 base64 + 32 字节 + 合法 Ed25519 压缩点,
+    // 与 tools/release/validate-update-key.py 同一门禁。非法时直接 panic,
+    // 避免绕过 build_release.ps1 直接构建时把坏公钥带进产物(B 端永远验签失败)。
     if let Some(pk) = &pubkey {
+        if let Err(reason) = validate_pubkey(pk) {
+            panic!("QIDIWORK_UPDATER_PUBKEY 不合法: {reason}");
+        }
         println!("cargo:rustc-env=QIDIWORK_UPDATER_PUBKEY={pk}");
     }
 
@@ -31,4 +35,25 @@ fn main() {
     println!("cargo:rerun-if-env-changed=PROFILE");
 
     tauri_build::build()
+}
+
+fn validate_pubkey(raw: &str) -> Result<(), String> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(raw)
+        .map_err(|e| format!("不是标准 base64({e})"))?;
+    if bytes.len() != 32 {
+        return Err(format!("解码后应为 32 字节,实际 {} 字节", bytes.len()));
+    }
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&bytes);
+    // 与 Python 预检一致:拒绝身份点(全零前缀的弱公钥)。
+    let mut identity = [0u8; 32];
+    identity[0] = 1;
+    if arr == identity {
+        return Err("公钥是 Ed25519 身份点(弱密钥),拒绝使用".to_string());
+    }
+    ed25519_dalek::VerifyingKey::from_bytes(&arr)
+        .map_err(|e| format!("不是合法 Ed25519 公钥({e})"))?;
+    Ok(())
 }

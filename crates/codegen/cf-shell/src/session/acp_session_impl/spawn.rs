@@ -1111,9 +1111,16 @@ pub(crate) async fn spawn_session_actor(
     let (event_tx, event_rx) = mpsc::unbounded_channel::<SessionEvent>();
     let mut sampler_config_initial = sampling_config.clone();
     sampler_config_initial.idle_timeout_secs = Some(inference_idle_timeout_secs);
+    let agent_name_for_handle = initial_agent_type
+        .as_deref()
+        .unwrap_or(crate::agent::config::DEFAULT_AGENT_TYPE)
+        .to_owned();
     let sampler_retry_policy = cf_sampler::RetryPolicy {
         max_retries: max_retries.unwrap_or(5),
         rate_limit_retry_threshold: 2,
+        failover_on_rate_limit: crate::agent::config::is_critical_verification_agent(
+            &agent_name_for_handle,
+        ),
     };
     let (sampler_event_tx, sampler_event_rx) =
         tokio::sync::mpsc::unbounded_channel::<cf_sampler::SamplingEvent>();
@@ -1123,10 +1130,6 @@ pub(crate) async fn spawn_session_actor(
         sampler_event_tx,
     );
     let attribution_callback_for_handle = attribution_callback.clone();
-    let agent_name_for_handle = initial_agent_type
-        .as_deref()
-        .unwrap_or(crate::agent::config::DEFAULT_AGENT_TYPE)
-        .to_owned();
     let allowed_subagent_types_for_handle = agent.definition().allowed_subagent_types.clone();
     let mut hook_discovery_errors: Vec<cf_hooks::error::HookError> = Vec::new();
     let built_hook_registry: Option<Arc<cf_hooks::discovery::HookRegistry>> =

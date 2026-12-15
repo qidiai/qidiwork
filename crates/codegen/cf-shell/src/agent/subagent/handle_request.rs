@@ -536,6 +536,25 @@ pub(crate) async fn handle_subagent_request(
             }
         }
     }
+    if crate::agent::config::is_critical_verification_agent(&definition.name) {
+        let fallbacks =
+            super::resolve_critical_verification_fallbacks(&ctx, &effective_model_id).await;
+        if fallbacks.is_empty() {
+            tracing::warn!(
+                subagent_type = %definition.name,
+                model = %effective_model_id.0,
+                "critical verification agent has no usable fallback model; persistent 429 will fail without a model switch"
+            );
+        } else {
+            tracing::info!(
+                subagent_type = %definition.name,
+                model = %effective_model_id.0,
+                fallback_count = fallbacks.len(),
+                "critical verification agent: enabled 429 model failover"
+            );
+            effective_sampling_config.fallback_configs = fallbacks;
+        }
+    }
     let subagent_id = request.id.clone();
     let child_session_id = acp::SessionId::new(subagent_id.clone());
     let override_cwd = select_override_cwd(

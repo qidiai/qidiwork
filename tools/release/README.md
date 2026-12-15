@@ -36,7 +36,7 @@
 ```bash
 python tools/release/gen-update-key.py
 # PRIVATE_KEY=G:\qidiwork-secrets\update-signing-key.pem
-# PUBLIC_KEY_B64=BEIDI/hLq5LZ5RfFzoLm/+LyIrhie91tMy/fh9GXH3A=
+# PUBLIC_KEY_B64=bU8qO7K5Jwh7kSUSDBOemf4AIOa1ePI1c6oQSWLkCio=
 ```
 
 `PUBLIC_KEY_B64` 就是注入客户端的公钥（32 字节 raw 的 base64）。
@@ -92,15 +92,15 @@ python tools/release/sign-update.py --key <pem> --file <exe> \
 
 ```bash
 # Windows cmd
-set QIDIWORK_UPDATER_PUBKEY=BEIDI/hLq5LZ5RfFzoLm/+LyIrhie91tMy/fh9GXH3A=
+set QIDIWORK_UPDATER_PUBKEY=bU8qO7K5Jwh7kSUSDBOemf4AIOa1ePI1c6oQSWLkCio=
 npm run tauri build
 
 # PowerShell
-$env:QIDIWORK_UPDATER_PUBKEY="BEIDI/hLq5LZ5RfFzoLm/+LyIrhie91tMy/fh9GXH3A="
+$env:QIDIWORK_UPDATER_PUBKEY="bU8qO7K5Jwh7kSUSDBOemf4AIOa1ePI1c6oQSWLkCio="
 npm run tauri build
 
 # bash / Git Bash
-export QIDIWORK_UPDATER_PUBKEY=BEIDI/hLq5LZ5RfFzoLm/+LyIrhie91tMy/fh9GXH3A=
+export QIDIWORK_UPDATER_PUBKEY=bU8qO7K5Jwh7kSUSDBOemf4AIOa1ePI1c6oQSWLkCio=
 npm run tauri build
 ```
 

@@ -1075,6 +1075,43 @@ async fn read_parent_sampling_config(
         .model_compaction_at_tokens(ctx.model_id.0.as_ref());
     (fallback, ctx.model_id.clone())
 }
+/// Build the fallback chain for a critical verification subagent.
+///
+/// First preference is the pinned model's configured `fallback_models`.
+/// When that chain is empty, fall back to the parent session's live model
+/// (if it differs), so a rate-limited audit seat still has one alternate
+/// provider/model to try. Deduplicates by `(base_url, model)`.
+pub(crate) async fn resolve_critical_verification_fallbacks(
+    ctx: &SubagentSpawnContext,
+    model_id: &acp::ModelId,
+) -> Vec<cf_sampler::SamplerConfig> {
+    let mut configs = crate::agent::config::resolve_fallback_sampler_configs(
+        model_id.0.as_ref(),
+        &ctx.models_manager.models(),
+        ctx.auth.as_ref().map(|a| a.key.as_str()),
+        ctx.alpha_test_key.clone(),
+        ctx.sampling_config.client_version.clone(),
+    );
+
+    let (parent_config, parent_id) = read_parent_sampling_config(ctx).await;
+    let primary_model =
+        crate::agent::config::find_model_by_id(&ctx.available_models, model_id.0.as_ref())
+            .map(|entry| entry.info().model.clone())
+            .unwrap_or_else(|| model_id.0.to_string());
+    if parent_id.0.as_ref() != model_id.0.as_ref() && parent_config.model != primary_model {
+        tracing::info!(
+            model = %primary_model,
+            fallback_model = %parent_config.model,
+            "critical verification agent: appending parent model as last-resort fallback"
+        );
+        configs.push(parent_config);
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    configs.retain(|c| seen.insert((c.base_url.clone(), c.model.clone())));
+    configs
+}
+
 /// `AuthType` for a subagent: BYOK ⇒ `ApiKey` (don't overwrite the BYOK
 /// key); session-based ACP method ⇒ `SessionToken` (keep refresh wired);
 /// otherwise `ApiKey`.

@@ -433,6 +433,23 @@ pub fn is_failover_error(err: &SamplingError) -> bool {
     }
 }
 
+/// Failover eligibility with an opt-in for 429 rate limits.
+///
+/// 429 is normally excluded from [`is_failover_error`] because waiting is
+/// usually better than switching models. Critical verification subagents
+/// opt in: if their pinned model is persistently rate-limited, the audit
+/// must still run, so a configured fallback model is preferable to a
+/// blocked task.
+pub fn is_failover_eligible(err: &SamplingError, allow_rate_limit: bool) -> bool {
+    // A server that explicitly says "do not retry" or a deterministic
+    // context-window overflow must not be laundered into a model switch:
+    // the same payload will fail on the fallback too.
+    if err.should_retry_header() == Some(false) || err.is_context_length_error() {
+        return false;
+    }
+    is_failover_error(err) || (allow_rate_limit && err.is_rate_limited())
+}
+
 /// Build a human-readable, telemetry-friendly description of a sampling
 /// error.
 ///
@@ -744,6 +761,50 @@ mod tests {
         assert!(is_failover_error(&SamplingError::IdleTimeout {
             elapsed_secs: 300
         }));
+    }
+
+    #[test]
+    fn rate_limit_failover_requires_opt_in() {
+        let rate_limited = api_err(StatusCode::TOO_MANY_REQUESTS, "slow down");
+        assert!(!is_failover_eligible(&rate_limited, false));
+        assert!(is_failover_eligible(&rate_limited, true));
+
+        let bad_gateway = api_err(StatusCode::BAD_GATEWAY, "upstream dead");
+        assert!(is_failover_eligible(&bad_gateway, false));
+        assert!(is_failover_eligible(&bad_gateway, true));
+
+        let bad_request = api_err(StatusCode::BAD_REQUEST, "bad param");
+        assert!(!is_failover_eligible(&bad_request, true));
+    }
+
+    #[test]
+    fn failover_rejects_server_no_retry_and_context_errors() {
+        let no_retry = SamplingError::Api {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            message: "slow down".into(),
+            model_metadata: None,
+            retry_after_secs: None,
+            should_retry: Some(false),
+        };
+        assert!(!is_failover_eligible(&no_retry, true));
+
+        let context_429 = SamplingError::Api {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            message: "maximum context length exceeded".into(),
+            model_metadata: None,
+            retry_after_secs: None,
+            should_retry: None,
+        };
+        assert!(!is_failover_eligible(&context_429, true));
+
+        let context_500 = SamplingError::Api {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: "context_length_exceeded".into(),
+            model_metadata: None,
+            retry_after_secs: None,
+            should_retry: None,
+        };
+        assert!(!is_failover_eligible(&context_500, false));
     }
 
     #[test]

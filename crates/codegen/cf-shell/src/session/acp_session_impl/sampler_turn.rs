@@ -459,13 +459,28 @@ impl SessionActor {
             .as_ref()
             .and_then(|am| am.current_or_expired())
             .map(|a| a.key);
-        let fallback_configs = crate::agent::config::resolve_fallback_sampler_configs(
+        let mut fallback_configs = crate::agent::config::resolve_fallback_sampler_configs(
             &cfg.model,
             &self.models_manager.models(),
             session_key.as_deref(),
             creds.alpha_test_key.clone(),
             creds.client_version.clone(),
         );
+        // Preserve spawn-time failover entries that are not derivable from
+        // the model catalog alone (notably the parent-model fallback added
+        // for critical verification subagents). Same model only: a model
+        // switch must start from that model's own chain.
+        if let Some(current) = self.sampler_handle.get_config().await
+            && current.model == cfg.model
+        {
+            for fallback in current.fallback_configs {
+                if !fallback_configs.iter().any(|existing| {
+                    existing.base_url == fallback.base_url && existing.model == fallback.model
+                }) {
+                    fallback_configs.push(fallback);
+                }
+            }
+        }
         SamplingConfig {
             api_key: creds.api_key,
             base_url: cfg.base_url,

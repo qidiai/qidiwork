@@ -42,6 +42,19 @@ pub const DEFAULT_AGENT_TYPE: &str = "qidi-build-plan";
 pub fn default_agent_type() -> String {
     DEFAULT_AGENT_TYPE.to_owned()
 }
+/// Agent types whose failure blocks acceptance and which therefore opt in
+/// to 429 model failover. Defaults to the two verification seats; extend at
+/// runtime with a comma-separated `QIDI_CRITICAL_VERIFICATION_AGENTS`.
+pub fn is_critical_verification_agent(agent_type: &str) -> bool {
+    matches!(agent_type, "assertion-checker" | "material-auditor")
+        || std::env::var("QIDI_CRITICAL_VERIFICATION_AGENTS")
+            .ok()
+            .is_some_and(|list| {
+                list.split(',')
+                    .map(str::trim)
+                    .any(|name| !name.is_empty() && name == agent_type)
+            })
+}
 /// Default base URL for the cli chat proxy.
 /// Rebrand completion (2026-10-16): default now points at the qidiai platform; env/config overrides still win.
 pub const CLI_CHAT_PROXY_BASE_URL_DEFAULT: &str = "https://api.qidiai.ltd/v1";
@@ -11709,5 +11722,19 @@ default = "grok-4.5"
         let r = resolve_mcp_recursive_config_watch(None, None, None, None, Some(false));
         assert!(!r.value);
         assert_eq!(r.source, ConfigSource::Remote);
+    }
+}
+
+#[cfg(test)]
+mod critical_verification_agent_tests {
+    use super::is_critical_verification_agent;
+
+    #[test]
+    fn default_verification_seats_are_critical() {
+        assert!(is_critical_verification_agent("assertion-checker"));
+        assert!(is_critical_verification_agent("material-auditor"));
+        assert!(!is_critical_verification_agent("orchestra-coder"));
+        assert!(!is_critical_verification_agent("qidi-build-plan"));
+        assert!(!is_critical_verification_agent(""));
     }
 }

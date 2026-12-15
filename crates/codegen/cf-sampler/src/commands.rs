@@ -36,6 +36,11 @@ pub(crate) enum SamplerCommand {
     /// Update the default sampling config (model switch, auth refresh).
     UpdateConfig { config: Box<SamplerConfig> },
 
+    /// Query: clone the current default sampling config.
+    GetConfig {
+        reply: oneshot::Sender<SamplerConfig>,
+    },
+
     /// Query: is a specific request still in flight?
     IsActive {
         request_id: RequestId,

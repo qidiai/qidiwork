@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 移除前端未使用的 `@tauri-apps/plugin-opener` JS 依赖（0.1.16 审计 F-3）；后端仍使用同名 Rust 插件执行窄命令。
 
 ### Known Issues
-- 0.1.17 发布信息见线上 `latest.json`；0.1.15 起自动更新使用 `Emmi2`，0.1.13 / 0.1.14-test 仍需手动安装 0.1.15 或更新版本。
+- 0.1.17 已于 2026-12-15 发布（安装包 SHA-256 `3b856e5167d371732fae964e957f96c76e997a6aeb6f2889e265598b6e8414b3`，40,109,498 字节）；0.1.15 起自动更新使用 `Emmi2`，0.1.13 / 0.1.14-test 仍需手动安装 0.1.15 或更新版本。
 - 充值入口保持隐藏；`pay.qidiai.ltd` 未部署、真实支付前端与商户凭据未就绪，恢复入口前需完成 `docs/ops/recharge-sandbox.md` §8 与 `qidiwork-docs/交接/2026-12-15-充值生产化评估.md`。
 - `open_bid_report` 校验到打开之间仍有极窄 TOCTOU；`open_external_url` 允许任意 http/https/mailto（产品选择）；`open_login_uri` 放行同可注册域 https。
 - 残余 P2：Job Object 在 spawn 后绑定；更新器重哈希/启动 TOCTOU 与清单签名不绑定 version/url；资料自身 `有效期` 未建模（待产品裁决）。

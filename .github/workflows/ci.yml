@@ -189,6 +189,10 @@ jobs:
         env:
           RUST_TEST_THREADS: "2"
           CARGO_PROFILE_DEV_DEBUGINFO: "0"
+          # R-4：无符号链接权限时测试从静默 SKIP 改为硬失败，杜绝假绿。
+          # GitHub windows-latest 允许创建符号链接（本地严格模式实测 0 SKIP）；
+          # junction 用例本就不依赖提权。qidiwork-cli 无符号链接用例，不设此变量。
+          QIDIWORK_STRICT_SYMLINK_TESTS: "1"
 
       # qidiwork-cli 是 GUI workspace 的子 crate（gui/src-tauri/cli），上面的
       # GUI 全量测试不会覆盖它；单独设门禁，内存纪律与 GUI Rust tests 对齐。
@@ -199,7 +203,8 @@ jobs:
           CARGO_PROFILE_DEV_DEBUGINFO: "0"
 
   python-sandbox:
-    # 沙箱支付服务（services/payment-sandbox）单测门禁；不接触真实商户。
+    # Python 门禁：沙箱支付服务（services/payment-sandbox）单测 + 发布工具
+    # 自测（更新公钥预检器与 gui/src-tauri/build.rs 同口径）；不接触真实商户。
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -208,6 +213,12 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      # R-6：发布公钥预检器与客户端 build.rs 同口径（含 U+001C–U+001F 边界），
+      # 纯 stdlib、不依赖 payment-sandbox 的 dev extras；与 .cnb.yml 的
+      # python:3.12 stage 保持同构。
+      - name: Release key validator self-test
+        run: python tools/release/test_validate_update_key.py
 
       - name: Install payment sandbox (dev extras)
         run: |

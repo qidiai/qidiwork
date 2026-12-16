@@ -14,7 +14,10 @@
      x 符号位与解不一致);
   5. 公钥是小阶点/弱公钥(身份点或 order 2/4/8,即 8*P == O)。
 
-门禁口径与 gui/src-tauri/build.rs 的 validate_pubkey 一致。
+门禁口径与 gui/src-tauri/build.rs 的 validate_pubkey 一致;首尾空白只裁剪
+Rust `str::trim()` 的 Unicode White_Space 集合(共 25 个码位,不含
+U+001C–U+001F 这四个分隔符——Python 的 str.strip() 默认会把它们当空白,
+那样两侧的接受/拒绝集合就不一致)。
 
 用法:
     python tools/release/validate-update-key.py                 # 读环境变量
@@ -35,6 +38,18 @@ import sys
 
 ENV_NAME = "QIDIWORK_UPDATER_PUBKEY"
 KEY_LEN = 32
+
+# Rust `str::trim()`(即 char::is_whitespace,Unicode White_Space)裁剪的码位。
+# 与 Python 无参 str.strip() 的唯一差异是 U+001C–U+001F:Python 的
+# str.isspace() 把这四个分隔符也算空白,而 Rust 不算。这里显式列出,保证
+# 校验器与 build.rs 的接受/拒绝集合逐字符一致。
+RUST_WHITESPACE_CHARS = (
+    "\u0009\u000a\u000b\u000c\u000d"  # TAB / LF / VT / FF / CR
+    "\u0020"  # SPACE
+    "\u0085\u00a0\u1680"  # NEL / NO-BREAK SPACE / OGHAM SPACE MARK
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000"
+)
 
 # Ed25519 域参数(curve25519: y^2 = x^2 + 1 + d*x^2*y^2, p = 2^255 - 19)。
 _P = 2**255 - 19
@@ -140,7 +155,9 @@ def validate(value: str | None) -> tuple[bool, str]:
     if value is None:
         return False, f"未设置环境变量 {ENV_NAME}(客户端会静默跳过验签)"
 
-    key = value.strip()
+    # 只裁剪 Rust trim() 认的空白:U+001C–U+001F 留在原串里,随后被
+    # _decode_std_base64 的 isspace() 检查拒绝(与 build.rs 一样判非法)。
+    key = value.strip(RUST_WHITESPACE_CHARS)
     if not key:
         return False, f"{ENV_NAME} 为空(客户端会静默跳过验签)"
 

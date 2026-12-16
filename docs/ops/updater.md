@@ -58,6 +58,7 @@ cargo build --release   # 或 npm run tauri build
 - 走 `option_env!("QIDIWORK_UPDATER_PUBKEY")`：**编译期读取**，改公钥必须重新构建。
 - 空白值等价于未配置。
 - 公钥预检门禁（`tools/release/validate-update-key.py` 与 `gui/src-tauri/build.rs` 的接受/拒绝集合一致；`build_release.ps1` 先跑前者）：
+  - 首尾空白只裁剪 Rust `str::trim()` 的 Unicode White_Space 集合（25 个码位：TAB/LF/VT/FF/CR、空格、NEL、NBSP、U+1680、U+2000–U+200A、U+2028/U+2029、U+202F、U+205F、U+3000），**不含 U+001C–U+001F**；这四个分隔符包裹公钥时两侧都拒绝（Python 默认 `str.strip()` 会裁掉它们而放行，已改显式裁剪集合）；
   - 规范标准 base64：拒绝内部空白、URL-safe 字母表、非规范填充位/填充（Rust 解码后 re-encode 必须等于输入）；
   - 解码后恰 32 字节；
   - 合法 Ed25519 压缩点且 `y < 2^255-19`：拒绝 `y >= p` 的非规范编码（如 `y=p+1`、`y=p+3`）与模平方无解的字节串；
@@ -140,11 +141,13 @@ cargo test --lib updater
 `download_rejects_bad_args_before_network`（空地址 / 非 http(s) / 非法 sha256 在联网前拒）、
 `run_update_rejects_outside_dir`。**不测真实网络。**
 
-公钥预检自测（在仓库根目录运行；与 `build.rs` 同口径，覆盖规范 base64、`y < p`、8 个小阶点、Emmi2）：
+公钥预检自测（在仓库根目录运行；与 `build.rs` 同口径，覆盖规范 base64、`y < p`、8 个小阶点、Emmi2，以及 U+001C–U+001F 首尾包裹拒绝与 Rust 空白裁剪集合对齐）：
 
 ```bash
-python tools/release/test_validate_update_key.py   # 期望 16/16 passed
+python tools/release/test_validate_update_key.py   # 期望 18/18 passed
 ```
+
+该自测已接入 CI：GitHub Actions 的 `python-sandbox` job 与 CNB 的 `python:3.12` stage 都会运行（与 `.cnb.yml` 同构）。
 
 ## 9. 排障
 
@@ -180,7 +183,7 @@ npm run tauri build
 
 # 0.1.15 起：构建注入并签清单均使用当前新钥（旧 bU8q 私钥已丢失，见下方"当前密钥状态"）
 python tools/release/sign-update.py --key G:/qidiwork-secrets/update-signing-key.pem \
-  --file prod/releases/qidiwork-setup-0.1.17.exe --version 0.1.17 --verify
+  --file prod/releases/qidiwork-setup-0.1.18.exe --version 0.1.18 --verify
 ```
 
 - 私钥**绝不入库**，固定放仓库外 `G:\qidiwork-secrets\` 并做离线备份。
@@ -188,5 +191,5 @@ python tools/release/sign-update.py --key G:/qidiwork-secrets/update-signing-key
   `-r4` 不能写进 `version`；`sign-update.py` 省略 `--version` 时会自动剥掉 `-rN` 并从文件名推导，
   推导结果打到 stderr，务必人工核对。
 - **换钥 = 一次迁移**：旧客户端内嵌旧公钥，新钥签的新包会被它硬拒。必须先发一次"带新公钥"的版本：该版用旧钥签、客户端内嵌新钥；等用户装上来之后，再正式用新钥签后续版本。release 构建不能以"不注入公钥"的过渡态发布（`build.rs` 会直接失败）。
-- **当前密钥状态（0.1.17）**：0.1.12–0.1.14-test 客户端内嵌旧公钥 `bU8qO7K5Jwh7kSUSDBOemf4AIOa1ePI1c6oQSWLkCio=`；0.1.15 起客户端内嵌新公钥 `Emmi2NzeKgdGLCy93wHoUgQlJEwtztu4y+lK3SPEebU=`（当前 `G:\qidiwork-secrets\update-signing-key.pem` 即新钥）。0.1.15–0.1.17 的清单均已用 `Emmi2` 签名并发布；后续版本继续用新钥签清单。
+- **当前密钥状态（0.1.18）**：0.1.12–0.1.14-test 客户端内嵌旧公钥 `bU8qO7K5Jwh7kSUSDBOemf4AIOa1ePI1c6oQSWLkCio=`；0.1.15 起客户端内嵌新公钥 `Emmi2NzeKgdGLCy93wHoUgQlJEwtztu4y+lK3SPEebU=`（当前 `G:\qidiwork-secrets\update-signing-key.pem` 即新钥）。0.1.15–0.1.18 的清单均已用 `Emmi2` 签名并发布；后续版本继续用新钥签清单。
 - 旧私钥 `bU8q` 已在 2026-12-10 生成新钥时被覆盖，本机未找到备份；0.1.13 会自动更新到下载验签阶段后因 `bU8q` 验签失败而拒绝，0.1.14-test 则因版本号 `0.1.14-test` 不满足 `parse_version` 的三段纯数字规则而直接判为无更新（`bU8q` 是第二重阻断）；两者都需从下载页手动下载 0.1.15 或更新版本覆盖安装（0.1.15 起自动更新恢复）。这是未按「旧钥签过渡版」理想迁移的现状；**后续换钥务必先离线备份旧私钥**。

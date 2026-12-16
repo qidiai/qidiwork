@@ -350,7 +350,7 @@ struct ResolvedSessionCwd {
 ///
 /// 只做字符串/分量判断,不调用 canonicalize / symlink_metadata 等,因此对
 /// 被控输入(UNC 等)不会触发 SMB 或设备解析。`label` 仅用于错误文案。
-/// 供会话 cwd 与标书体检报告等入口复用。
+/// 供会话 cwd、标书体检/授权与报告打开等入口复用。
 fn validate_local_absolute_path(raw: &str, label: &str) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -409,6 +409,37 @@ fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
         linked || meta.file_attributes() & 0x400 != 0
     };
     linked
+}
+
+/// 校验 `path` 是已存在的**目录**，且本身不是符号链接/Windows 重解析点。
+///
+/// 调用方须先完成本地绝对路径预检(见 [`validate_local_absolute_path`])，
+/// 保证此处不会对 UNC/设备路径触发文件系统解析。`label` 仅用于错误文案。
+fn ensure_dir_not_link(path: &Path, label: &str) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("{label}不存在或不可访问({}): {e}", path.display()))?;
+    if is_reparse_or_symlink(&meta) {
+        return Err(format!(
+            "{label}不能是符号链接或重解析点: {}",
+            path.display()
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(format!("{label}不是目录: {}", path.display()));
+    }
+    Ok(())
+}
+
+/// 标书体检三个入口(`report` / `authorize` / `revoke`)的项目目录口径：
+/// 本地绝对路径 + 已存在目录 + 非符号链接/重解析点。
+///
+/// 与 `open_bid_report` 的项目目录校验保持一致：纯路径预检先拒绝
+/// UNC/设备/相对路径(不触发 SMB/设备解析)，再拒绝项目目录自身是
+/// 符号链接/junction，避免把链接目录交给体检读取或授权文件落盘。
+fn validate_bid_project_dir(raw: &str) -> Result<PathBuf, String> {
+    let path = validate_local_absolute_path(raw, "项目目录")?;
+    ensure_dir_not_link(&path, "项目目录")?;
+    Ok(path)
 }
 
 /// 解析会话工作目录:显式 cwd(去空白后非空)先经本地绝对路径校验后原样使用;
@@ -1531,10 +1562,8 @@ pub struct BidHealthResult {
 /// 标书体检：评分响应 + 废标核对 + 资料授权 + 结构问题。
 #[tauri::command]
 pub async fn bid_health_report(project_dir: String) -> Result<BidHealthResult, String> {
-    if project_dir.trim().is_empty() {
-        return Err("项目目录为空".to_string());
-    }
-    let dir = PathBuf::from(project_dir);
+    // R-2：项目目录必须先过本地绝对路径 + 非链接/重解析点校验，再进入体检与报告落盘。
+    let dir = validate_bid_project_dir(&project_dir)?;
     tauri::async_runtime::spawn_blocking(move || {
         let report = office::bid::audit::analyze(&dir)?;
         let markdown = office::bid::audit::render_markdown(&report);
@@ -1561,16 +1590,14 @@ pub async fn bid_health_authorize(
     scope: String,
     expires_at: Option<String>,
 ) -> Result<(), String> {
-    if project_dir.trim().is_empty() {
-        return Err("项目目录为空".to_string());
-    }
+    // R-2：与体检入口同一口径校验项目目录，避免授权记录写到链接/UNC 项目目录。
+    let dir = validate_bid_project_dir(&project_dir)?;
     if material_id.trim().is_empty() {
         return Err("资料编号为空".to_string());
     }
     if authorized_by.trim().is_empty() {
         return Err("请填写授权人".to_string());
     }
-    let dir = PathBuf::from(project_dir);
     tauri::async_runtime::spawn_blocking(move || {
         // 授权前用当前磁盘状态复核:该资料必须真的处于"待授权"。
         // 前端可能拿的是旧报告(切换过项目目录),后端不能信任它(体检 P0-4)。
@@ -1614,13 +1641,11 @@ pub async fn bid_health_revoke_authorization(
     material_id: String,
     revoked_by: Option<String>,
 ) -> Result<(), String> {
-    if project_dir.trim().is_empty() {
-        return Err("项目目录为空".to_string());
-    }
+    // R-2：与体检/授权入口同一口径校验项目目录，避免撤销记录写到链接/UNC 项目目录。
+    let dir = validate_bid_project_dir(&project_dir)?;
     if material_id.trim().is_empty() {
         return Err("资料编号为空".to_string());
     }
-    let dir = PathBuf::from(project_dir);
     tauri::async_runtime::spawn_blocking(move || {
         let report = office::bid::audit::analyze(&dir)?;
         let row = report
@@ -1734,9 +1759,18 @@ fn ensure_regular_file_not_link(path: &Path, label: &str) -> Result<(), String> 
 /// 校验并返回可打开的体检报告路径：必须是 `project_dir/标书体检报告.md` 的
 /// 规范化结果，且项目目录、报告文件与报告路径均不得是符号链接/重解析点。
 ///
-/// 顺序：先做纯路径预检（[`validate_local_absolute_path`]），再检查链接/常规
-/// 文件，最后才 canonicalize 并比较；被控前端传入 UNC/设备路径时不会触发
-/// 任何文件系统解析（避免 SMB）。
+/// 顺序：先做纯路径预检（[`validate_local_absolute_path`]），再检查项目目录
+/// 自身不是链接，随后 canonicalize 项目目录并**只**把固定报告文件名拼到该
+/// 规范化目录上（不 canonicalize `expected`）；再检查报告文件/报告路径非常规
+/// 文件/链接，最后才 canonicalize 报告路径并做三项等值校验（完整路径、父目录、
+/// 文件名）。这样即使预检之后报告被替换成指向项目外 `.cmd` 的链接，`actual`
+/// 也会落到链接目标而无法等于 `expected`，不会出现旧实现那样"两侧同时
+/// canonicalize 到外部目标"而放行的情况。
+///
+/// 残余窗口：`actual = canonicalize(report_path)` 之后到系统 opener 按路径
+/// 打开 `actual` 之前，报告文件仍可能被替换为符号链接/重解析点；纯路径
+/// opener API 无法消除该窗口。祖先目录是 junction 时也不在本函数检查范围
+/// （只拒绝项目目录自身是链接）。
 pub fn resolve_bid_report_path(project_dir: &str, report_path: &str) -> Result<PathBuf, String> {
     let dir = project_dir.trim();
     let report = report_path.trim();
@@ -1751,29 +1785,29 @@ pub fn resolve_bid_report_path(project_dir: &str, report_path: &str) -> Result<P
     let report_path_buf = validate_local_absolute_path(report, "报告路径")?;
 
     // 2) 项目目录本身不得是符号链接/junction（否则“项目目录”可整体指向别处）。
-    let dir_meta =
-        std::fs::symlink_metadata(&dir_path).map_err(|e| format!("项目目录无效: {e}"))?;
-    if is_reparse_or_symlink(&dir_meta) {
-        return Err(format!(
-            "项目目录不能是符号链接或重解析点: {}",
-            dir_path.display()
-        ));
-    }
-    if !dir_meta.is_dir() {
-        return Err(format!("项目目录不是目录: {}", dir_path.display()));
-    }
+    ensure_dir_not_link(&dir_path, "项目目录")?;
 
-    // 3) 固定的报告文件与前端传入的报告路径都必须是常规文件且非链接/重解析点。
-    let expected_path = dir_path.join(office::bid::audit::DEFAULT_REPORT_FILE);
-    ensure_regular_file_not_link(&expected_path, "标书体检报告")?;
+    // 3) 先规范化项目目录；`expected` 由规范化目录 + 固定文件名拼出，**不做
+    //    canonicalize**，避免报告被替换为外部链接时两侧同时落到外部目标。
+    let canonical_dir =
+        std::fs::canonicalize(&dir_path).map_err(|e| format!("项目目录无效: {e}"))?;
+    let expected = canonical_dir.join(office::bid::audit::DEFAULT_REPORT_FILE);
+
+    // 4) 固定的报告文件与前端传入的报告路径都必须是常规文件且非链接/重解析点。
+    ensure_regular_file_not_link(&expected, "标书体检报告")?;
     ensure_regular_file_not_link(&report_path_buf, "报告路径")?;
 
-    // 4) 预检全部通过后才 canonicalize：规范化后必须与项目目录下的报告文件一致。
-    let expected =
-        std::fs::canonicalize(&expected_path).map_err(|e| format!("报告文件无效: {e}"))?;
+    // 5) 预检全部通过后才 canonicalize 报告路径：必须精确等于 expected，
+    //    且父目录/文件名分别与规范化项目目录、固定报告名一致。
     let actual =
         std::fs::canonicalize(&report_path_buf).map_err(|e| format!("报告文件无效: {e}"))?;
-    if actual != expected {
+    if actual != expected
+        || actual.parent() != Some(canonical_dir.as_path())
+        || actual.file_name()
+            != Some(std::ffi::OsStr::new(
+                office::bid::audit::DEFAULT_REPORT_FILE,
+            ))
+    {
         return Err("只允许打开项目目录下的标书体检报告".to_string());
     }
     Ok(actual)
@@ -1905,19 +1939,41 @@ mod opener_narrow_tests {
         let resolved =
             resolve_bid_report_path(&dir.to_string_lossy(), &report.to_string_lossy()).unwrap();
         assert_eq!(resolved, std::fs::canonicalize(&report).unwrap());
+        let canonical_dir = std::fs::canonicalize(&dir).unwrap();
+        assert_eq!(
+            resolved.parent(),
+            Some(canonical_dir.as_path()),
+            "解析结果父目录必须是规范化后的项目目录"
+        );
+        assert_eq!(
+            resolved.file_name().and_then(|n| n.to_str()),
+            Some(office::bid::audit::DEFAULT_REPORT_FILE),
+            "解析结果文件名必须是固定报告名"
+        );
+        // 词法上带 `.` 的报告路径也应 canonicalize 到同一个 expected（expected 不做 canonicalize）。
+        let dotted = dir.join(".").join(office::bid::audit::DEFAULT_REPORT_FILE);
+        assert_eq!(
+            resolve_bid_report_path(&dir.to_string_lossy(), &dotted.to_string_lossy()).unwrap(),
+            std::fs::canonicalize(&report).unwrap(),
+            "非规范词法路径应解析到同一 canonical 报告路径"
+        );
 
         let other = dir.join("other.md");
         std::fs::write(&other, "x").unwrap();
+        let err =
+            resolve_bid_report_path(&dir.to_string_lossy(), &other.to_string_lossy()).unwrap_err();
         assert!(
-            resolve_bid_report_path(&dir.to_string_lossy(), &other.to_string_lossy()).is_err(),
-            "项目目录内非默认报告文件应拒绝"
+            err.contains("只允许打开项目目录下"),
+            "项目目录内非默认报告文件应被身份校验拒绝: {err}"
         );
 
         let outside = root.path().join("outside.md");
         std::fs::write(&outside, "x").unwrap();
+        let err = resolve_bid_report_path(&dir.to_string_lossy(), &outside.to_string_lossy())
+            .unwrap_err();
         assert!(
-            resolve_bid_report_path(&dir.to_string_lossy(), &outside.to_string_lossy()).is_err(),
-            "项目目录外文件应拒绝"
+            err.contains("只允许打开项目目录下"),
+            "项目目录外文件应被身份校验拒绝: {err}"
         );
 
         // 项目目录不是目录（是普通文件）时拒绝。
@@ -2125,6 +2181,215 @@ mod opener_narrow_tests {
         assert!(
             resolve_bid_report_path(&valid_dir, &report.to_string_lossy()).is_ok(),
             "合法项目目录与报告路径应通过"
+        );
+    }
+
+    /// R-2：体检/授权/撤销三个入口共用同一项目目录口径：必须是本地绝对路径 +
+    /// 已存在目录 + 非符号链接/重解析点。UNC/设备/相对路径在纯路径预检阶段
+    /// 拒绝（不触发文件系统解析），三个命令都不得进入体检/落盘。
+    #[tokio::test]
+    async fn bid_health_commands_reject_untrusted_project_dirs() {
+        let mut bad_dirs = vec![
+            r"\\server\share".to_string(),
+            r"\\?\UNC\server\share".to_string(),
+            r"\\.\C:\Windows".to_string(),
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1".to_string(),
+            "relative/proj".to_string(),
+            ".".to_string(),
+            "..".to_string(),
+        ];
+        #[cfg(windows)]
+        {
+            bad_dirs.push(r"C:proj".to_string());
+            bad_dirs.push(r"\proj".to_string());
+            bad_dirs.push(r"C:\proj\..\evil".to_string());
+        }
+        for bad in &bad_dirs {
+            let err = validate_bid_project_dir(bad).unwrap_err();
+            assert!(
+                err.contains("项目目录"),
+                "应以项目目录预检错误拒绝 {bad}: {err}"
+            );
+            assert!(
+                !err.contains("不存在") && !err.contains("不可访问") && !err.contains("无效"),
+                "应在路径预检阶段拒绝，不得落到文件系统访问: {bad} -> {err}"
+            );
+
+            let e1 = bid_health_report(bad.clone())
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("bid_health_report 应拒绝 {bad}"));
+            let e2 = bid_health_authorize(
+                bad.clone(),
+                "M01".to_string(),
+                "测试人".to_string(),
+                "project".to_string(),
+                None,
+            )
+            .await
+            .unwrap_err();
+            let e3 = bid_health_revoke_authorization(bad.clone(), "M01".to_string(), None)
+                .await
+                .unwrap_err();
+            for err in [e1, e2, e3] {
+                assert!(
+                    err.contains("项目目录"),
+                    "三个体检入口都应以项目目录错误拒绝 {bad}: {err}"
+                );
+                assert!(
+                    !err.contains("不存在") && !err.contains("不可访问") && !err.contains("无效"),
+                    "三个体检入口都应在路径预检阶段拒绝 {bad}: {err}"
+                );
+            }
+        }
+    }
+
+    /// R-2：项目目录自身是 junction/符号链接时，report/authorize/revoke 三个入口
+    /// 都拒绝；对照的真实目标目录仍是合法绝对路径，可正常进入体检。
+    #[tokio::test]
+    async fn bid_health_commands_reject_linked_project_dir() {
+        let root = TempDir::new("health-dir-link");
+        let target = root.path().join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("bid.project.json"), r#"{"title":"测试标书"}"#).unwrap();
+        let alias = root.path().join("alias");
+        if !symlink_dir_or_skip(&alias, &target, "bid health project dir junction") {
+            return;
+        }
+
+        let alias_str = alias.to_string_lossy().to_string();
+        let err = validate_bid_project_dir(&alias_str).unwrap_err();
+        assert!(
+            err.contains("项目目录") && (err.contains("符号链接") || err.contains("重解析点")),
+            "helper 应拒绝链接项目目录: {err}"
+        );
+        let e1 = bid_health_report(alias_str.clone())
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("bid_health_report 应拒绝链接项目目录"));
+        let e2 = bid_health_authorize(
+            alias_str.clone(),
+            "M01".to_string(),
+            "测试人".to_string(),
+            "project".to_string(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        let e3 = bid_health_revoke_authorization(alias_str.clone(), "M01".to_string(), None)
+            .await
+            .unwrap_err();
+        for err in [e1, e2, e3] {
+            assert!(
+                err.contains("项目目录") && (err.contains("符号链接") || err.contains("重解析点")),
+                "链接项目目录应被拒绝: {err}"
+            );
+        }
+
+        // 对照：真实目标目录必须仍可通过体检（不影响正常绝对路径）。
+        let target_str = target.to_string_lossy().to_string();
+        let res = bid_health_report(target_str)
+            .await
+            .expect("真实项目目录应通过体检");
+        assert!(
+            PathBuf::from(&res.report_path).is_file(),
+            "体检报告应落盘到真实项目目录"
+        );
+    }
+
+    /// R-2：项目目录是普通文件或不存在时明确拒绝，不把错误留给体检/写盘内部。
+    #[tokio::test]
+    async fn bid_health_commands_require_existing_directory() {
+        let root = TempDir::new("health-dir-shape");
+        let file = root.path().join("not-a-dir");
+        std::fs::write(&file, "x").unwrap();
+        let file_str = file.to_string_lossy().to_string();
+        let err = validate_bid_project_dir(&file_str).unwrap_err();
+        assert!(
+            err.contains("项目目录") && err.contains("不是目录"),
+            "普通文件应被拒绝: {err}"
+        );
+        let err = bid_health_report(file_str)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("bid_health_report 应拒绝普通文件项目目录"));
+        assert!(
+            err.contains("项目目录") && err.contains("不是目录"),
+            "report 应拒绝普通文件: {err}"
+        );
+
+        let missing = root.path().join("missing");
+        let missing_str = missing.to_string_lossy().to_string();
+        let err = validate_bid_project_dir(&missing_str).unwrap_err();
+        assert!(
+            err.contains("项目目录") && err.contains("不存在"),
+            "缺失目录应被明确拒绝: {err}"
+        );
+        let err = bid_health_authorize(
+            missing_str,
+            "M01".to_string(),
+            "测试人".to_string(),
+            "project".to_string(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("项目目录") && err.contains("不存在"),
+            "authorize 应拒绝缺失目录: {err}"
+        );
+    }
+
+    /// R-2：合法本地绝对路径的项目目录不被误伤；三个入口都能通过目录校验，
+    /// report 落盘成功，authorize/revoke 进入磁盘状态复核。
+    #[tokio::test]
+    async fn bid_health_commands_accept_valid_absolute_project_dir() {
+        let root = TempDir::new("health-valid");
+        let proj = root.path().join("proj");
+        std::fs::create_dir_all(proj.join("chapters")).unwrap();
+        std::fs::write(
+            proj.join("bid.project.json"),
+            r#"{"title":"测试标书","project_id":"P-test"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("chapters").join("01-概述.md"),
+            "# 测试标书\n\n## 工程概况\n\n正文。\n",
+        )
+        .unwrap();
+        let dir = proj.to_string_lossy().to_string();
+        assert_eq!(validate_bid_project_dir(&dir).unwrap(), proj);
+
+        let res = bid_health_report(dir.clone())
+            .await
+            .expect("合法绝对路径应通过体检");
+        let report_path = proj.join(office::bid::audit::DEFAULT_REPORT_FILE);
+        assert_eq!(PathBuf::from(&res.report_path), report_path);
+        assert!(
+            std::fs::read_to_string(&report_path).is_ok_and(|s| !s.is_empty()),
+            "体检报告应落盘且非空"
+        );
+
+        let err = bid_health_authorize(
+            dir.clone(),
+            "M-not-exist".to_string(),
+            "测试人".to_string(),
+            "project".to_string(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("本次体检未发现资料"),
+            "合法目录应进入授权复核（而不是被目录校验拦截）: {err}"
+        );
+
+        let err = bid_health_revoke_authorization(dir, "M-not-exist".to_string(), None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("本次体检未发现资料"),
+            "合法目录应进入撤销复核（而不是被目录校验拦截）: {err}"
         );
     }
 

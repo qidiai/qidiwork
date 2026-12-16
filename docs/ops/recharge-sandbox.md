@@ -3,7 +3,7 @@
 本文说明桌面端充值入口如何连本地 `services/payment-sandbox` 与独立充值网页
 `website/qidi-pay`，以及从沙箱走到生产前必须补齐的事项。
 
-> **当前发布状态（0.1.17，0.1.16 起隐藏）**：GUI 设置页的「充值 / 查看额度」入口已默认隐藏（`gui/src/composables/useRecharge.ts` 的 `RECHARGE_ENTRY_ENABLED = false`），因为 `pay.qidiai.ltd` 生产站点、真实支付前端与商户凭据均未就绪（域名当前无法解析）。0.1.15 曾保留暴露，普通用户点击会连本机沙箱失败；隐藏期间外部 `qidiwork://recharge/return?...` 回跳同样被忽略（见 §5）。真实支付完成验收后改回 `true` 并在发布环境注入正式 `QIDI_PAYMENT_API_URL` / `QIDI_PAYMENT_WEB_URL` 即可恢复。上线前须完成 §8 与 `qidiwork-docs/交接/2026-12-15-充值生产化评估.md`。
+> **当前发布状态（0.1.18，0.1.16 起隐藏）**：GUI 设置页的「充值 / 查看额度」入口已默认隐藏（`gui/src/composables/useRecharge.ts` 的 `RECHARGE_ENTRY_ENABLED = false`），因为 `pay.qidiai.ltd` 生产站点、真实支付前端与商户凭据均未就绪（域名当前无法解析）。0.1.15 曾保留暴露，普通用户点击会连本机沙箱失败；隐藏期间外部 `qidiwork://recharge/return?...` 回跳同样被忽略（见 §5）。真实支付完成验收后改回 `true` 并在发布环境注入正式 `QIDI_PAYMENT_API_URL` / `QIDI_PAYMENT_WEB_URL` 即可恢复。上线前须完成 §8 与 `qidiwork-docs/交接/2026-12-15-充值生产化评估.md`。
 
 本文档只描述充值子系统：GUI（Rust 命令、弹窗、深链监听）、
 `services/payment-sandbox`（CORS、同源联调脚本、测试）、`website/qidi-pay`

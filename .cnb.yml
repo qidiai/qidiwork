@@ -133,6 +133,11 @@ main:
     - docker:
         image: python:3.12
       stages:
+        - name: release-key-validator
+          script:
+            # 发布公钥预检器自测（与 gui/src-tauri/build.rs 同口径，含
+            # U+001C–U+001F 边界）；纯 stdlib，无需 pip install。
+            - python tools/release/test_validate_update_key.py
         - name: payment-sandbox-tests
           script:
             - python -m pip install --upgrade pip
@@ -252,6 +257,11 @@ main:
     - docker:
         image: python:3.12
       stages:
+        - name: release-key-validator
+          script:
+            # 发布公钥预检器自测（与 gui/src-tauri/build.rs 同口径，含
+            # U+001C–U+001F 边界）；纯 stdlib，无需 pip install。
+            - python tools/release/test_validate_update_key.py
         - name: payment-sandbox-tests
           script:
             - python -m pip install --upgrade pip

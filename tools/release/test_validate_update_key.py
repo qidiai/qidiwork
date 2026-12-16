@@ -3,7 +3,9 @@
 
 覆盖:合法 RFC 8032 / 生产 Emmi2 公钥、环境变量缺失/为空、非 base64、
 内部空白、非规范 base64 填充位、长度错误、URL-safe 字母表、非规范 y 编码
-(y=p / p+1 / p+3)、身份点、全部 8 个小阶点(order 2/4/8)、
+(y=p / p+1 / p+3)、身份点、全部 8 个小阶点(order 2/4/8)、首尾空白裁剪
+集合与 Rust `str::trim()` 对齐(U+001C–U+001F 包裹拒绝、Rust 认的 Unicode
+空白容忍)、
 命令行 --key/--env/退出码。
 
 用法:
@@ -89,6 +91,53 @@ def surrounding_whitespace_tolerated() -> None:
     # PowerShell 里 `$env:X = "..."` 可能带尾随换行,与 Rust 侧的 trim 保持一致。
     ok, message = validate_update_key.validate(f"  {RFC8032_PUBKEY_B64}\n")
     assert ok, message
+
+
+@case
+def rust_trim_whitespace_set_matches_build_rs() -> None:
+    # 与 Rust str::trim()(char::is_whitespace,Unicode White_Space)同口径:
+    # 25 个码位;U+001C–U+001F 是 Python isspace() 多出来的分隔符,Rust 不裁剪。
+    expected = {
+        chr(cp)
+        for cp in (
+            *range(0x09, 0x0E),
+            0x20,
+            0x85,
+            0xA0,
+            0x1680,
+            *range(0x2000, 0x200B),
+            0x2028,
+            0x2029,
+            0x202F,
+            0x205F,
+            0x3000,
+        )
+    }
+    assert len(expected) == 25
+    assert set(validate_update_key.RUST_WHITESPACE_CHARS) == expected
+    for cp in (0x1C, 0x1D, 0x1E, 0x1F):
+        assert chr(cp) not in expected
+
+    # 对照:集合内的 Unicode 空白在首尾仍被容忍(与 Rust trim() 一致)。
+    for ch in ("\t", "\r\n", "\u00a0", "\u1680", "\u2028", "\u3000"):
+        ok, message = validate_update_key.validate(f"{ch}{PROD_PUBKEY_B64}{ch}")
+        assert ok, f"Rust 空白 {ch!r} 应被容忍: {message}"
+
+
+@case
+def rust_untrimmed_separator_wrapping_emmi2_rejected() -> None:
+    # F-2 残余边界(U+001C–U+001F):Python 默认 strip() 会把它们当空白裁掉,
+    # Rust trim() 不会。两侧必须都拒绝,不能 Python 判合法而 build.rs 判非法。
+    for cp in (0x1C, 0x1D, 0x1E, 0x1F):
+        sep = chr(cp)
+        for label, value in (
+            ("leading", sep + PROD_PUBKEY_B64),
+            ("trailing", PROD_PUBKEY_B64 + sep),
+            ("both", sep + PROD_PUBKEY_B64 + sep),
+        ):
+            ok, message = validate_update_key.validate(value)
+            assert not ok, f"U+{cp:04X} {label} 包裹的 Emmi2 不应通过"
+            assert "空白" in message, f"U+{cp:04X} {label}: {message}"
 
 
 @case
@@ -250,6 +299,15 @@ def cli_exit_codes_and_env() -> None:
     )
     assert override.returncode == 1
     assert "身份点" in override.stderr
+
+    # 1C 分隔符包裹必须失败(不能因 Python strip() 默认行为而放行,否则
+    # 校验器会放行 build.rs 拒绝的公钥)。
+    env["QIDIWORK_UPDATER_PUBKEY"] = "\x1c" + RFC8032_PUBKEY_B64
+    wrapped = subprocess.run(
+        [sys.executable, str(SCRIPT)], capture_output=True, text=True, env=env
+    )
+    assert wrapped.returncode == 1, wrapped
+    assert "FAIL" in wrapped.stderr
 
 
 def main() -> int:

@@ -41,9 +41,9 @@ python tools/release/gen-update-key.py
 
 `PUBLIC_KEY_B64` 就是注入客户端的公钥（32 字节 raw 的 base64）。
 
-> **当前密钥（0.1.17）**：`Emmi2…` 是 0.1.15 起构建与清单签名使用的新钥（对应 `G:\qidiwork-secrets\update-signing-key.pem`）；`bU8qO7K5Jwh7kSUSDBOemf4AIOa1ePI1c6oQSWLkCio=` 是 0.1.12–0.1.14-test 的旧公钥，旧私钥已于 2026-12-10 被覆盖且未找回。0.1.15–0.1.17 清单已用新钥签并发布；0.1.13 / 0.1.14-test 用户无法自动更新，需手动下载 0.1.15 或更新版本。
+> **当前密钥（0.1.18）**：`Emmi2…` 是 0.1.15 起构建与清单签名使用的新钥（对应 `G:\qidiwork-secrets\update-signing-key.pem`）；`bU8qO7K5Jwh7kSUSDBOemf4AIOa1ePI1c6oQSWLkCio=` 是 0.1.12–0.1.14-test 的旧公钥，旧私钥已于 2026-12-10 被覆盖且未找回。0.1.15–0.1.18 清单已用新钥签并发布；0.1.13 / 0.1.14-test 用户无法自动更新，需手动下载 0.1.15 或更新版本。
 
-## 2. 发版步骤（0.1.17 示例）
+## 2. 发版步骤（0.1.18 示例）
 
 ```bash
 # ① 先统一五处版本号并通过一致性门禁
@@ -56,18 +56,18 @@ npm run tauri build
 # ③ 算摘要 + 签名（用当前新钥 Emmi2；输出可直接粘进 latest-*.json 的 gui 段）
 python tools/release/sign-update.py \
   --key G:/qidiwork-secrets/update-signing-key.pem \
-  --file prod/releases/qidiwork-setup-0.1.17.exe \
-  --version 0.1.17 --verify
+  --file prod/releases/qidiwork-setup-0.1.18.exe \
+  --version 0.1.18 --verify
 
 # ④ 把输出 JSON 里的 sha256 / size_bytes / sig 填进 prod/releases/latest-<ver>.json，
 #    并补 url / notes / published_at（file 字段用安装包文件名）
 #    同时更新 *.sha256 文本（见下方一行命令）
 
 # ⑤ 上传安装包 + 清单到 https://qidiwork.qidiai.ltd/releases/ ，并本地留档
-sha256sum -b prod/releases/qidiwork-setup-0.1.17.exe > prod/releases/qidiwork-setup-0.1.17.exe.sha256
+sha256sum -b prod/releases/qidiwork-setup-0.1.18.exe > prod/releases/qidiwork-setup-0.1.18.exe.sha256
 ```
 
-> `.sha256` 文件保留 `哈希 *prod/releases/<file>` 路径格式（与 0.1.15–0.1.17 一致）；在仓库根目录可用 `sha256sum -c prod/releases/qidiwork-setup-0.1.17.exe.sha256` 校验。服务器上如只保留安装包，请直接跑 `sha256sum qidiwork-setup-0.1.17.exe` 与清单比对，或把 `.sha256` 的路径改为文件名。
+> `.sha256` 文件保留 `哈希 *prod/releases/<file>` 路径格式（与 0.1.15–0.1.18 一致）；在仓库根目录可用 `sha256sum -c prod/releases/qidiwork-setup-0.1.18.exe.sha256` 校验。服务器上如只保留安装包，请直接跑 `sha256sum qidiwork-setup-0.1.18.exe` 与清单比对，或把 `.sha256` 的路径改为文件名。
 
 `--version` 可省略：从文件名推导（`qidiwork-setup-0.1.11-r4.exe` → `0.1.11`，
 重打包后缀 `-rN` 会被剥掉；`-alpha.6` 之类语义化预发布标签保留）。推导结果会打到 stderr，**务必核对**。
@@ -111,7 +111,7 @@ export QIDIWORK_UPDATER_PUBKEY=Emmi2NzeKgdGLCy93wHoUgQlJEwtztu4y+lK3SPEebU=
 npm run tauri build
 ```
 
-- 公钥预检门禁（`validate-update-key.py` 与 `gui/src-tauri/build.rs` 的接受/拒绝集合一致）：规范标准 base64（无内部空白、URL-safe、非规范填充位/填充）、解码后恰 32 字节、合法 Ed25519 压缩点且 `y < 2^255-19`、拒绝全部小阶点（身份点与 order 2/4/8）。`build_release.ps1` 会先跑 `validate-update-key.py`；直接构建时 `build.rs` 对已提供的公钥执行同一校验（release profile 缺公钥也会 panic）。未注入只在开发 / 调试构建里出现（结果 `verified=false` 且不可运行）。
+- 公钥预检门禁（`validate-update-key.py` 与 `gui/src-tauri/build.rs` 的接受/拒绝集合一致）：首尾空白只裁剪 Rust `str::trim()` 的 Unicode White_Space 集合（25 个码位，**不含 U+001C–U+001F**；这四个分隔符包裹时两侧都拒绝）、规范标准 base64（无内部空白、URL-safe、非规范填充位/填充）、解码后恰 32 字节、合法 Ed25519 压缩点且 `y < 2^255-19`、拒绝全部小阶点（身份点与 order 2/4/8）。`build_release.ps1` 会先跑 `validate-update-key.py`；直接构建时 `build.rs` 对已提供的公钥执行同一校验（release profile 缺公钥也会 panic）。未注入只在开发 / 调试构建里出现（结果 `verified=false` 且不可运行）。
 - 已注入 → 清单**必须有 `sig`**，缺失或验签失败一律硬报错（`清单缺少 sig,而本版本已配置更新公钥`）。
 - 注入后先做一次真实发版回归：装旧版客户端 → 点检查更新 → 必须出现「已验证」徽标，才算链路通。
 
@@ -136,12 +136,12 @@ npm run tauri build
 3. 期间清单里可以同时写旧包（旧钥签）与新包（新钥签），由版本号决定客户端下哪个。
 4. 记录换钥日期与两把公钥的 base64，落到发版记录里，避免下次再猜。
 
-**0.1.17 的现状**：0.1.15 起客户端注入新钥 `Emmi2…`，0.1.15–0.1.17 清单也用该新钥签并已发布；旧 `bU8q` 私钥未找回，0.1.13 / 0.1.14-test 的自动更新会验签失败，需手动下载 0.1.15 或更新版本。后续换钥务必先离线备份旧钥，再按本节流程迁移。详见 `docs/ops/updater.md` §11。
+**0.1.18 的现状**：0.1.15 起客户端注入新钥 `Emmi2…`，0.1.15–0.1.18 清单也用该新钥签并已发布；旧 `bU8q` 私钥未找回，0.1.13 / 0.1.14-test 的自动更新会验签失败，需手动下载 0.1.15 或更新版本。后续换钥务必先离线备份旧钥，再按本节流程迁移。详见 `docs/ops/updater.md` §11。
 
 ## 6. 自测（不碰 prod 文件）
 
 ```bash
-python G:/qidiwork/tools/release/test_validate_update_key.py   # 期望 16/16 passed(公钥预检同口径)
+python G:/qidiwork/tools/release/test_validate_update_key.py   # 期望 18/18 passed(公钥预检同口径;CI 已接入)
 mkdir -p /tmp/sign-test && cd /tmp/sign-test
 python G:/qidiwork/tools/release/gen-update-key.py
 python G:/qidiwork/tools/release/sign-update.py --key update-signing-key.pem \

@@ -67,3 +67,4 @@ CUsers*
 # Python 工具缓存(tools/release 等)
 __pycache__/
 *.pyc
+build_log_*.txt

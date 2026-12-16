@@ -10,19 +10,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.1.18] - 2026-12-16
 
 ### Security
-- `open_bid_report` TOCTOU 收紧（0.1.17 审计 N-1/R-3）：先 `canonicalize(project_dir)`，`expected` 改为 `canonical_dir.join("标书体检报告.md")` 且**不再 canonicalize expected**；对 expected/report_path 做 `symlink_metadata` 常规文件+非链接检查后再 `canonicalize(report_path)`，要求 `actual == expected`、父目录为 `canonical_dir`、文件名为固定报告名。预检后把报告换成指向项目外 `.cmd` 的链接会因 `actual != expected` 被拒，残余窗口收窄到 `canonicalize`→`open_path` 之间；补 symlink/等价词法路径测试。
+- `open_bid_report` TOCTOU 收紧（0.1.17 审计 N-1/R-3）：先 `canonicalize(project_dir)`，`expected` 改为 `canonical_dir.join("标书体检报告.md")` 且**不再 canonicalize expected**；对 expected/report_path 做 `symlink_metadata` 常规文件+非链接检查后再 `canonicalize(report_path)`，要求父目录为 `canonical_dir`、文件名为固定报告名（Windows 下大小写不敏感，兼容磁盘上的 `.MD` 变体）。预检后把报告换成指向项目外 `.cmd` 的链接会因 `actual` 解析到外部、父目录/文件名不匹配被拒，残余窗口收窄到 `canonicalize`→`open_path` 之间；补 parent/file_name/等价词法路径断言（symlink/junction 用例沿用 0.1.17）与 `.MD` 兼容用例。
 - `bid_health_report` / `bid_health_authorize` / `bid_health_revoke_authorization` 对 `project_dir` 统一做本地绝对路径 + 非链接/重解析点校验（R-2）：相对路径/UNC/设备路径/链接目录明确拒绝（GUI 目录选择器返回的绝对路径不受影响）。
+- `write_json_atomic`（`bid_health_authorize`/`revoke` 写 `bid.authorizations.json`）补父目录/目标文件非符号链接、非重解析点检查，与 `write_report_atomic_to` 写侧口径一致（0.1.18 审计 R-14）；`docs/ops/bid-export-ui.md` 与体检弹窗提示补充“项目目录必须本地绝对路径、不能是链接/UNC”（R-13）。
 - 更新公钥预检边界对齐（0.1.17 审计 N-3/R-5）：Python 校验器只裁剪 Rust `str::trim()` 的 Unicode White_Space 25 码位，**不含 U+001C–U+001F**；用这四个分隔符首尾包裹 Emmi2 时 Python 与 `build.rs` 均拒绝；`test_validate_update_key.py` 16 → 18 例。
 
 ### Added
-- `gui/tests/check-opener-contract.mjs`：静态防回退契约——`package.json`/lock/`gui/src` 不得再引入 `@tauri-apps/plugin-opener`/`openUrl`/`openPath`，capability 不得授予 `opener:*`，并断言 `open_external_url`/`open_login_uri`/`open_bid_report` 定义与注册。
+- `gui/tests/check-opener-contract.mjs`：静态防回退契约——`package.json`/lock/`gui/src` 不得再引入 `@tauri-apps/plugin-opener`/`plugin:opener`/`openUrl`/`openPath`，`capabilities/*.json` 均不得授予 `opener:*`，并断言 `open_external_url`/`open_login_uri`/`open_bid_report` 定义与注册。
 
 ### Changed
 - CI 门禁补齐（0.1.17 审计 R-4/R-6）：GitHub Actions `python-sandbox` job 运行 `tools/release/test_validate_update_key.py`；`GUI Rust tests` 设置 `QIDIWORK_STRICT_SYMLINK_TESTS=1`（无符号链接权限时不再静默 SKIP）；CNB 两处 `python:3.12` stage 新增 `release-key-validator`。
 
 ### Known Issues
 - 0.1.18 发布信息见线上 `latest.json`；0.1.15 起自动更新使用 `Emmi2`，0.1.13 / 0.1.14-test 仍需手动安装 0.1.15 或更新版本。
-- 祖先目录是 junction 时不在 `open_bid_report` 检查范围（只拒绝项目目录自身是链接；解析后仍落在项目目录内，需具备祖先目录写权限）；`canonicalize`→`open_path` 之间仍有极窄 TOCTOU（本地文件系统视为可信，未做句柄化打开）。
+- 祖先目录是 junction 时不在 `open_bid_report` 检查范围（只拒绝项目目录自身是链接；解析后仍落在项目目录内，需具备祖先目录写权限）；`canonicalize`→`open_path` 之间仍有极窄 TOCTOU（本地文件系统视为可信，未做句柄化打开）；`ensure_dir_not_link`→`canonicalize(project_dir)` 间项目目录被本地竞态替换为 junction 时，可打开解析后项目目录内的普通 `.md`（不能是 `.cmd`；0.1.18 审计 N-2）。
 - 充值入口保持隐藏；`pay.qidiai.ltd` 未部署、真实支付前端与商户凭据未就绪，恢复入口前需完成 `docs/ops/recharge-sandbox.md` §8 与 `qidiwork-docs/交接/2026-12-15-充值生产化评估.md`。
 - 残余 P2：Job Object 在 spawn 后绑定；更新器重哈希/启动 TOCTOU 与清单签名不绑定 version/url；资料自身 `有效期` 未建模（待产品裁决）。
 

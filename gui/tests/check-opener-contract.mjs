@@ -4,8 +4,8 @@
 //
 // 覆盖:
 // 1. gui/package.json 与 gui/package-lock.json 不含 @tauri-apps/plugin-opener;
-// 2. gui/src 不含 plugin-opener / openUrl / openPath 引用;
-// 3. capabilities/default.json 未授予 opener:allow-open-url / opener:allow-open-path;
+// 2. gui/src 不含 plugin-opener / openUrl / openPath / plugin:opener 引用;
+// 3. capabilities/*.json 未授予 opener:allow-open-url / opener:allow-open-path;
 // 4. lib.rs 在 invoke_handler 中注册 open_external_url / open_login_uri / open_bid_report;
 // 5. commands.rs 定义 open_external_url / open_bid_report,auth.rs 定义 open_login_uri;
 // 6. RECHARGE_ENTRY_ENABLED 开关与门控仍存在(值不强制;深链绑定/弹窗门控细节
@@ -89,6 +89,7 @@ section("gui/src 无 plugin-opener / openUrl / openPath 引用", () => {
 
   const forbidden = [
     ["plugin-opener", /plugin-opener/],
+    ["plugin:opener", /plugin:opener/i],
     ["openUrl", /\bopenUrl\b/],
     ["openPath", /\bopenPath\b/],
   ];
@@ -108,32 +109,40 @@ section("gui/src 无 plugin-opener / openUrl / openPath 引用", () => {
 // ----------------------------------------------------- 3. opener 权限收紧
 
 section("capability 未授予 opener:allow-open-url / opener:allow-open-path", () => {
-  const capability = readJson("gui/src-tauri/capabilities/default.json");
-  assert.ok(
-    Array.isArray(capability.permissions),
-    "capabilities/default.json 缺少 permissions 数组",
+  const capabilityFiles = walk(path.join(guiDir, "src-tauri", "capabilities")).filter((file) =>
+    file.endsWith(".json"),
   );
-  const identifiers = capability.permissions.map((permission) =>
-    typeof permission === "string" ? permission : (permission?.identifier ?? ""),
-  );
+  assert.ok(capabilityFiles.length > 0, "gui/src-tauri/capabilities 下未找到任何 .json");
 
-  assert.ok(
-    !identifiers.includes("opener:allow-open-url"),
-    "capability 不得授予 opener:allow-open-url(外部链接走 open_external_url / open_login_uri)",
-  );
-  assert.ok(
-    !identifiers.includes("opener:allow-open-path"),
-    "capability 不得授予 opener:allow-open-path(体检报告走 open_bid_report)",
-  );
+  for (const file of capabilityFiles) {
+    const label = path.relative(repoRoot, file);
+    const capability = JSON.parse(fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n"));
+    assert.ok(
+      Array.isArray(capability.permissions),
+      `${label} 缺少 permissions 数组`,
+    );
+    const identifiers = capability.permissions.map((permission) =>
+      typeof permission === "string" ? permission : (permission?.identifier ?? ""),
+    );
 
-  const openerPermissions = identifiers.filter(
-    (identifier) => typeof identifier === "string" && identifier.startsWith("opener:"),
-  );
-  assert.deepEqual(
-    openerPermissions,
-    [],
-    `capability 不得再放开任何 opener:* 权限: ${openerPermissions.join(", ")}`,
-  );
+    assert.ok(
+      !identifiers.includes("opener:allow-open-url"),
+      `${label}: 不得授予 opener:allow-open-url(外部链接走 open_external_url / open_login_uri)`,
+    );
+    assert.ok(
+      !identifiers.includes("opener:allow-open-path"),
+      `${label}: 不得授予 opener:allow-open-path(体检报告走 open_bid_report)`,
+    );
+
+    const openerPermissions = identifiers.filter(
+      (identifier) => typeof identifier === "string" && identifier.startsWith("opener:"),
+    );
+    assert.deepEqual(
+      openerPermissions,
+      [],
+      `${label}: 不得再放开任何 opener:* 权限: ${openerPermissions.join(", ")}`,
+    );
+  }
 });
 
 // ---------------------------------------------------- 4. lib.rs 注册窄命令

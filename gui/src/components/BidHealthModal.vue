@@ -258,7 +258,7 @@ async function revoke(row: MaterialRow): Promise<void> {
             />
             <button class="btn ghost" :disabled="busy" @click="pickDir">选择…</button>
           </div>
-          <span class="field-hint">目录内需有 bid.project.json；评分项和资料库放 bid.scoring.json / bid.materials.json。</span>
+          <span class="field-hint">目录内需有 bid.project.json；评分项和资料库放 bid.scoring.json / bid.materials.json。项目目录必须是本地绝对路径（不支持相对路径/UNC，不能是符号链接/junction）。</span>
         </label>
 
         <div class="actions">

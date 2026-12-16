@@ -494,6 +494,21 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> BidResult<()> {
     let parent = path
         .parent()
         .ok_or_else(|| BidError::new("授权文件缺少父目录"))?;
+    // 0.1.18 R-14：与 write_report_atomic_to 同款链接防护——写授权 JSON 前
+    // 拒绝父目录或目标文件是符号链接/重解析点，避免本地竞态下把
+    // bid.authorizations.json 写到链接目标。
+    if std::fs::symlink_metadata(parent).is_ok_and(|m| is_link_or_reparse(&m)) {
+        return Err(BidError::new(format!(
+            "项目目录不能是符号链接或重解析点: {}",
+            parent.display()
+        )));
+    }
+    if std::fs::symlink_metadata(path).is_ok_and(|m| is_link_or_reparse(&m)) {
+        return Err(BidError::new(format!(
+            "授权文件路径不能是符号链接或重解析点: {}",
+            path.display()
+        )));
+    }
     let seq = AUTH_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let file_name = path
         .file_name()

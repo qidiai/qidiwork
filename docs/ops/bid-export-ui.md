@@ -60,7 +60,7 @@ pub async fn bid_export_md(
 主窗口右下角新增 **「🩺 标书体检」** 悬浮按钮（在「导出标书」上方），打开
 `gui/src/components/BidHealthModal.vue`。
 
-- 选择标书项目目录（需含 `bid.project.json`），点「运行体检」。
+- 选择标书项目目录（需含 `bid.project.json`），点「运行体检」。项目目录必须是**本地绝对路径**：不支持相对路径、UNC/网络路径、设备路径，也不能是符号链接/junction（目录选择器返回的绝对路径不受影响）。
 - 结果展示：评分响应矩阵、废标项、资料引用与授权、结构问题。
 - 待授权资料可点「授权…」，填写授权人、授权范围、有效期后确认；后端写
   `bid.authorizations.json` 并自动重新体检。

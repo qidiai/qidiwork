@@ -1797,17 +1797,21 @@ pub fn resolve_bid_report_path(project_dir: &str, report_path: &str) -> Result<P
     ensure_regular_file_not_link(&expected, "标书体检报告")?;
     ensure_regular_file_not_link(&report_path_buf, "报告路径")?;
 
-    // 5) 预检全部通过后才 canonicalize 报告路径：必须精确等于 expected，
-    //    且父目录/文件名分别与规范化项目目录、固定报告名一致。
+    // 5) 预检全部通过后才 canonicalize 报告路径：父目录必须等于规范化项目
+    //    目录，文件名必须等于固定报告名。Windows 文件系统大小写不敏感，
+    //    磁盘上的 `标书体检报告.MD` 也应可打开（0.1.17 旧逻辑可开）；因此
+    //    Windows 下文件名按 ASCII 大小写不敏感比较。expected 仍由规范化
+    //    目录 + 固定名构造、不 canonicalize，避免链接被同时解析到外部。
     let actual =
         std::fs::canonicalize(&report_path_buf).map_err(|e| format!("报告文件无效: {e}"))?;
-    if actual != expected
-        || actual.parent() != Some(canonical_dir.as_path())
-        || actual.file_name()
-            != Some(std::ffi::OsStr::new(
-                office::bid::audit::DEFAULT_REPORT_FILE,
-            ))
-    {
+    let actual_name_ok = match actual.file_name().and_then(|n| n.to_str()) {
+        Some(name) if cfg!(windows) => {
+            name.eq_ignore_ascii_case(office::bid::audit::DEFAULT_REPORT_FILE)
+        }
+        Some(name) => name == office::bid::audit::DEFAULT_REPORT_FILE,
+        None => false,
+    };
+    if actual.parent() != Some(canonical_dir.as_path()) || !actual_name_ok {
         return Err("只允许打开项目目录下的标书体检报告".to_string());
     }
     Ok(actual)
@@ -1997,6 +2001,32 @@ mod opener_narrow_tests {
             resolve_bid_report_path(&dir.to_string_lossy(), &report.to_string_lossy()).is_err(),
             "报告位置是目录时应拒绝"
         );
+    }
+
+    /// R-11（0.1.18 审计）：Windows 大小写不敏感文件系统下，磁盘报告名为
+    /// `标书体检报告.MD` 时，`expected` 固定为 `.md` 不应误拒（0.1.17 旧逻辑可开）。
+    #[cfg(windows)]
+    #[test]
+    fn bid_report_path_accepts_uppercase_extension_case_insensitive() {
+        let root = TempDir::new("upper-ext");
+        let dir = root.path().join("proj");
+        std::fs::create_dir_all(&dir).unwrap();
+        let upper = dir.join("标书体检报告.MD");
+        std::fs::write(&upper, "# report").unwrap();
+        let canonical_dir = std::fs::canonicalize(&dir).unwrap();
+        for report in [dir.join("标书体检报告.md"), upper.clone()] {
+            let resolved =
+                resolve_bid_report_path(&dir.to_string_lossy(), &report.to_string_lossy()).unwrap();
+            assert_eq!(resolved.parent(), Some(canonical_dir.as_path()));
+            assert!(
+                resolved
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("标书体检报告.md"),
+                "大小写变体应解析回同一报告文件"
+            );
+        }
     }
 
     /// F-1 核心：项目目录下的默认报告文件若是指向项目外 `.cmd` 的符号链接，

@@ -22,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CI 门禁补齐（0.1.17 审计 R-4/R-6）：GitHub Actions `python-sandbox` job 运行 `tools/release/test_validate_update_key.py`；`GUI Rust tests` 设置 `QIDIWORK_STRICT_SYMLINK_TESTS=1`（无符号链接权限时不再静默 SKIP）；CNB 两处 `python:3.12` stage 新增 `release-key-validator`。
 
 ### Known Issues
-- 0.1.18 发布信息见线上 `latest.json`；0.1.15 起自动更新使用 `Emmi2`，0.1.13 / 0.1.14-test 仍需手动安装 0.1.15 或更新版本。
+- 0.1.18 已于 2026-12-16 发布（安装包 SHA-256 `20f9180db266646ac3117354bd310e38a95a56d153c40b72e490f72637f93cca`，40,092,781 字节）；0.1.15 起自动更新使用 `Emmi2`，0.1.13 / 0.1.14-test 仍需手动安装 0.1.15 或更新版本。
 - 祖先目录是 junction 时不在 `open_bid_report` 检查范围（只拒绝项目目录自身是链接；解析后仍落在项目目录内，需具备祖先目录写权限）；`canonicalize`→`open_path` 之间仍有极窄 TOCTOU（本地文件系统视为可信，未做句柄化打开）；`ensure_dir_not_link`→`canonicalize(project_dir)` 间项目目录被本地竞态替换为 junction 时，可打开解析后项目目录内的普通 `.md`（不能是 `.cmd`；0.1.18 审计 N-2）。
 - 充值入口保持隐藏；`pay.qidiai.ltd` 未部署、真实支付前端与商户凭据未就绪，恢复入口前需完成 `docs/ops/recharge-sandbox.md` §8 与 `qidiwork-docs/交接/2026-12-15-充值生产化评估.md`。
 - 残余 P2：Job Object 在 spawn 后绑定；更新器重哈希/启动 TOCTOU 与清单签名不绑定 version/url；资料自身 `有效期` 未建模（待产品裁决）。
